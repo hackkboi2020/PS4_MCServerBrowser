@@ -1,0 +1,4 @@
+# One server per line:  Name|host[:port]
+# Override without rebuilding: put a copy at /data/mcstatus/servers.txt on the PS4
+SCPStealSMP|scpstealsmp.mcsh.gg
+# HackSteal|your.host.here

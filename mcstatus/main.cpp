@@ -45,7 +45,7 @@ static Img imDirt = {0, 0, 0}, imBtn[3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}, imP
 static Font fnt = {0, 0, 32, 0, 0};
 
 static bool loadImg(const char *name, Img &im) {
-    char path[128]; snprintf(path, sizeof path, "/app0/assets/gfx/%s.bin", name);
+    char path[128]; snprintf(path, sizeof path, "/app0/assets/images/%s.bin", name);
     FILE *f = fopen(path, "rb"); if (!f) return false;
     uint32_t hd[2]; if (fread(hd, 4, 2, f) != 2) { fclose(f); return false; }
     im.w = hd[0]; im.h = hd[1]; size_t n = (size_t)im.w * im.h;
@@ -57,7 +57,7 @@ static bool loadImg(const char *name, Img &im) {
     free(raw); return true;
 }
 static bool loadFont() {
-    FILE *f = fopen("/app0/assets/gfx/font.bin", "rb"); if (!f) return false;
+    FILE *f = fopen("/app0/assets/images/font.bin", "rb"); if (!f) return false;
     uint32_t hd[4]; if (fread(hd, 4, 4, f) != 4) { fclose(f); return false; }
     fnt.cw = hd[0]; fnt.ch = hd[1]; fnt.first = hd[2]; fnt.count = hd[3];
     size_t n = (size_t)fnt.cw * fnt.count * fnt.ch; fnt.a = (u8 *)malloc(n);
@@ -374,7 +374,7 @@ static void addServer(const char *name, const char *hostport) {
     nsv++;
 }
 static void loadServers() {
-    const char *paths[2] = {"/data/mcstatus/servers.txt", "/app0/assets/cfg/servers.txt"};
+    const char *paths[2] = {"/data/mcstatus/servers.txt", "/app0/assets/misc/servers.txt"};
     for (int k = 0; k < 2 && !nsv; k++) {
         FILE *f = fopen(paths[k], "r"); if (!f) continue; char line[256];
         while (fgets(line, sizeof line, f)) {

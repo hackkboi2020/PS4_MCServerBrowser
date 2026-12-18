@@ -22,5 +22,5 @@ jobs:
       - run: make
       - uses: actions/upload-artifact@v4
         with:
-          name: mcstatus-v3-pkg
+          name: mcstatus-v4-pkg
           path: "*.pkg"

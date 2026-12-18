@@ -1,13 +1,13 @@
 TITLE      := MC Server Status
-VERSION    := 1.00
-TITLE_ID   := BREW00501
-CONTENT_ID := IV0000-BREW00501_00-MCSTATUS00000001
-LIBS       := -lc -lkernel -lc++ -lSceVideoOut -lScePad -lSceUserService -lSceAudioOut -lSceNet -lSceSysmodule
+VERSION    := 1.10
+TITLE_ID   := MCST00001
+CONTENT_ID := IV0000-MCST00001_00-MCSERVERSTATUS01
+LIBS       := -lc -lkernel -lc++ -lSceVideoOut -lScePad -lSceUserService -lSceAudioOut -lSceNet -lSceSysmodule -lSceImeDialog -lSceCommonDialog
 
 TOOLCHAIN  := $(OO_PS4_TOOLCHAIN)
 SRCDIR     := mcstatus
 INTDIR     := build
-ASSETS     := $(wildcard assets/*/*)
+ASSETS     := $(wildcard assets/images/* assets/misc/* assets/audio/* assets/fonts/* assets/videos/*)
 LIBMODULES := sce_module/libc.prx sce_module/libSceFios2.prx
 CPPFILES   := $(wildcard $(SRCDIR)/*.cpp)
 OBJS       := $(patsubst $(SRCDIR)/%.cpp,$(INTDIR)/%.o,$(CPPFILES))
@@ -30,7 +30,7 @@ all: $(CONTENT_ID).pkg
 $(CONTENT_ID).pkg: pkg.gp4
 	$(TOOLCHAIN)/bin/$(CDIR)/PkgTool.Core pkg_build $< .
 
-pkg.gp4: eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png $(LIBMODULES) $(ASSETS)
+pkg.gp4: eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png sce_sys/pic0.png $(LIBMODULES) $(ASSETS)
 	$(TOOLCHAIN)/bin/$(CDIR)/create-gp4 -out $@ --content-id=$(CONTENT_ID) --files "$^"
 
 sce_module/%.prx: $(TOOLCHAIN)/samples/graphics/sce_module/%.prx

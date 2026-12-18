@@ -22,6 +22,9 @@
 #include <orbis/AudioOut.h>
 #include <orbis/Net.h>
 #include <orbis/Sysmodule.h>
+#include <orbis/ImeDialog.h>
+#include <orbis/CommonDialog.h>
+#include <sys/stat.h>
 
 #ifndef SO_NOSIGPIPE
 #define SO_NOSIGPIPE 0x00000800
@@ -41,7 +44,7 @@ typedef uint8_t u8;
 // ---------------------------------------------------------------- assets
 struct Img { int w, h; u32 *px; };
 struct Font { int cw, ch, first, count; u8 *a; };
-static Img imDirt = {0, 0, 0}, imBtn[3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}, imPing = {0, 0, 0};
+static Img imLogo = {0, 0, 0}, imDirt = {0, 0, 0}, imBtn[3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}, imPing = {0, 0, 0};
 static Font fnt = {0, 0, 32, 0, 0};
 
 static bool loadImg(const char *name, Img &im) {
@@ -211,15 +214,14 @@ static void audioInit(int userId) {
 
 // ---------------------------------------------------------------- servers + Minecraft status ping
 struct Srv {
-    char name[64], host[128]; int port;
-    volatile int state;  // 0 pending, 1 online, 2 offline
-    int online, max, ping; char motd[2][200]; char err[64];
-    volatile int gen, busy, again; uint64_t t0; int shown;
+    char name[64], host[128]; int port;  // port 0 = automatic (SRV lookup, then 25565)
+    volatile int state;                  // 0 pending, 1 online, 2 offline
+    int online, max, ping, proto, nplayers; char motd[2][200]; char err[64], ver[64]; char players[12][24];
+    volatile int gen, busy, again, dead; uint64_t t0, lastOk; int shown;
 };
-static Srv sv[16]; static int nsv = 0;
+static Srv *sv[16]; static int nsv = 0;
 static int netPool = -1;
-#define MC_SYSMODULE_NET 0x8000001C  // libSceNet (same value as ORBIS_SYSMODULE_INTERNAL_NET)
-// Older SDK headers declare these without prototypes, so call them through explicit function pointer types.
+#define MC_SYSMODULE_NET 0x8000001C  // libSceNet
 typedef int (*fnResCreate)(const char *, int, int);
 typedef int (*fnResNtoa)(int, const char *, void *, int, int, int);
 typedef int (*fnResDestroy)(int);
@@ -236,7 +238,6 @@ static const char *jkey(const char *j, const char *key) {
     return p;
 }
 static void put(char *out, int cap, char c) { int n = strlen(out); if (n < cap - 1) { out[n] = c; out[n + 1] = 0; } }
-// parse a JSON string at p (opening quote); appends to out (\u00a7 and UTF-8 section sign become marker byte 1)
 static const char *parseStr(const char *p, char *out, int cap) {
     p++;
     while (*p && *p != '"') {
@@ -256,6 +257,9 @@ static const char *parseStr(const char *p, char *out, int cap) {
     }
     if (*p == '"') p++;
     return p;
+}
+static void stripMarkers(char *s) {
+    char *w = s; for (u8 *r = (u8 *)s; *r; r++) { if (*r == 1) { if (r[1]) r++; continue; } *w++ = *r; } *w = 0;
 }
 static char colorCode(const char *name) {
     static const char *nm[16] = {"black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray",
@@ -281,10 +285,7 @@ static void extractMotd(const char *j, char *out, int cap) {
         k += isColor ? 7 : 6; while (*k == ' ' || *k == ':') k++;
         if (*k != '"') { q = k; continue; }
         if (isColor) { char tmp[40]; tmp[0] = 0; q = parseStr(k, tmp, sizeof tmp); pend = colorCode(tmp); }
-        else {
-            if (pend) { put(out, cap, 1); put(out, cap, pend); pend = 0; }
-            q = parseStr(k, out, cap);
-        }
+        else { if (pend) { put(out, cap, 1); put(out, cap, pend); pend = 0; } q = parseStr(k, out, cap); }
     }
     free(buf);
 }
@@ -295,20 +296,70 @@ static void splitMotd(const char *m, char l[2][200]) {
     if (nl) { strncpy(l[1], nl + 1, 199); l[1][199] = 0; char *z = strchr(l[1], '\n'); if (z) *z = 0; }
     for (int i = 0; i < 2; i++) { char *s = l[i]; while (*s == ' ') s++; memmove(l[i], s, strlen(s) + 1); int n = strlen(l[i]); while (n > 0 && l[i][n - 1] == ' ') l[i][--n] = 0; }
 }
-static int queryServer(const char *host, int port, Srv *o) {
-    o->err[0] = 0; uint32_t ip = 0; in_addr_t ia = inet_addr(host);
-    if (ia != (in_addr_t)-1) ip = ia;
-    else {
-        int rid = ((fnResCreate)sceNetResolverCreate)("mcres", netPool, 0);
-        if (rid < 0) { strcpy(o->err, "Network error"); return 0; }
-        uint32_t a = 0;
-        int rc = ((fnResNtoa)sceNetResolverStartNtoa)(rid, host, &a, 2000000, 2, 0); ((fnResDestroy)sceNetResolverDestroy)(rid);
-        if (rc < 0) { strcpy(o->err, "Can't resolve hostname"); return 0; }
-        ip = a;
+
+// ---- DNS over UDP (fallback when the system resolver fails; also used for SRV records)
+static int dnsName(u8 *b, const char *n) {
+    int p = 0;
+    while (*n) { const char *d = strchr(n, '.'); int l = d ? (int)(d - n) : (int)strlen(n); if (l <= 0 || l > 63) return -1; b[p++] = l; memcpy(b + p, n, l); p += l; n += l; if (d) n++; }
+    b[p++] = 0; return p;
+}
+static int skipName(const u8 *b, int len, int p) { while (p < len) { u8 c = b[p]; if (c == 0) return p + 1; if ((c & 0xC0) == 0xC0) return p + 2; p += c + 1; } return -1; }
+static void readName(const u8 *b, int len, int p, char *out, int cap) {
+    int n = 0, jumps = 0; out[0] = 0;
+    while (p < len) {
+        u8 c = b[p]; if (c == 0) break;
+        if ((c & 0xC0) == 0xC0) { if (p + 1 >= len || ++jumps > 10) return; p = ((c & 0x3F) << 8) | b[p + 1]; continue; }
+        p++; if (p + c > len) return; if (n && n < cap - 1) out[n++] = '.';
+        for (int i = 0; i < c && n < cap - 1; i++) out[n++] = b[p + i];
+        out[n] = 0; p += c;
     }
+}
+static bool dnsQuery(const char *name, int type, uint32_t *ip, int *port, char *target, int tcap) {
+    static const char *servers[2] = {"1.1.1.1", "8.8.8.8"};
+    for (int si = 0; si < 2; si++) {
+        int s = socket(AF_INET, SOCK_DGRAM, 0); if (s < 0) return false;
+        struct timeval tv = {2, 0}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        u8 q[300]; int n = 0; static const u8 hd[12] = {0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0};
+        memcpy(q, hd, 12); n = 12; int nl = dnsName(q + n, name); if (nl < 0) { close(s); return false; } n += nl;
+        q[n++] = type >> 8; q[n++] = type & 255; q[n++] = 0; q[n++] = 1;
+        struct sockaddr_in sa; memset(&sa, 0, sizeof sa); sa.sin_len = sizeof sa; sa.sin_family = AF_INET; sa.sin_port = (uint16_t)((53 >> 8) | (53 << 8)); sa.sin_addr.s_addr = inet_addr(servers[si]);
+        sendto(s, q, n, 0, (struct sockaddr *)&sa, sizeof sa);
+        u8 r[1500]; int rl = recv(s, r, sizeof r, 0); close(s);
+        if (rl < 12 || (r[3] & 15) != 0) continue;
+        int qd = (r[4] << 8) | r[5], an = (r[6] << 8) | r[7], p = 12;
+        for (int i = 0; i < qd; i++) { p = skipName(r, rl, p); if (p < 0) break; p += 4; }
+        for (int i = 0; i < an && p > 0; i++) {
+            p = skipName(r, rl, p); if (p < 0 || p + 10 > rl) break;
+            int t = (r[p] << 8) | r[p + 1], rd = (r[p + 8] << 8) | r[p + 9]; p += 10; if (p + rd > rl) break;
+            if (t == type) {
+                if (type == 1 && rd == 4) { memcpy(ip, r + p, 4); return true; }
+                if (type == 33 && rd >= 7) { if (port) *port = (r[p + 4] << 8) | r[p + 5]; readName(r, rl, p + 6, target, tcap); return true; }
+            }
+            p += rd;
+        }
+    }
+    return false;
+}
+static bool resolveHost(const char *host, uint32_t *ip) {
+    in_addr_t ia = inet_addr(host); if (ia != (in_addr_t)-1) { *ip = ia; return true; }
+    int rid = ((fnResCreate)sceNetResolverCreate)("mcres", netPool, 0);
+    if (rid >= 0) {
+        uint32_t a = 0; int rc = ((fnResNtoa)sceNetResolverStartNtoa)(rid, host, &a, 0, 0, 0); ((fnResDestroy)sceNetResolverDestroy)(rid);
+        if (rc >= 0 && a) { *ip = a; return true; }
+    }
+    return dnsQuery(host, 1, ip, 0, 0, 0);
+}
+
+static int queryServer(const char *host, int port, Srv *o) {
+    o->err[0] = 0; char connHost[128]; strncpy(connHost, host, 127); connHost[127] = 0; int cport = port ? port : 25565;
+    if (!port && inet_addr(host) == (in_addr_t)-1) {
+        char q[200]; snprintf(q, sizeof q, "_minecraft._tcp.%s", host); uint32_t d; int sp = 0; char tg[128]; tg[0] = 0;
+        if (dnsQuery(q, 33, &d, &sp, tg, sizeof tg) && sp > 0 && tg[0]) { strncpy(connHost, tg, 127); cport = sp; }
+    }
+    uint32_t ip = 0; if (!resolveHost(connHost, &ip)) { strcpy(o->err, "Can't resolve hostname"); return 0; }
     int s = socket(AF_INET, SOCK_STREAM, 0); if (s < 0) { strcpy(o->err, "Network error"); return 0; }
     struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
-    sa.sin_len = sizeof sa; sa.sin_family = AF_INET; sa.sin_port = (uint16_t)((port >> 8) | (port << 8)); sa.sin_addr.s_addr = ip;
+    sa.sin_len = sizeof sa; sa.sin_family = AF_INET; sa.sin_port = (uint16_t)((cport >> 8) | (cport << 8)); sa.sin_addr.s_addr = ip;
     int one = 1; setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
     int fl = fcntl(s, F_GETFL, 0); bool nb = fl >= 0 && fcntl(s, F_SETFL, fl | O_NONBLOCK) >= 0;
     int rc = connect(s, (struct sockaddr *)&sa, sizeof sa);
@@ -322,7 +373,7 @@ static int queryServer(const char *host, int port, Srv *o) {
     struct timeval tmo = {3, 0}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tmo, sizeof tmo); setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tmo, sizeof tmo);
     u8 body[400], pk[420]; int n = 0, hl = strlen(host);
     body[n++] = 0; n += putVar(body + n, 767); n += putVar(body + n, hl); memcpy(body + n, host, hl); n += hl;
-    body[n++] = port >> 8; body[n++] = port & 255; n += putVar(body + n, 1);
+    body[n++] = cport >> 8; body[n++] = cport & 255; n += putVar(body + n, 1);
     int m = putVar(pk, n); memcpy(pk + m, body, n); m += n; send(s, pk, m, 0);
     u8 req[2] = {1, 0}; uint64_t ts = sceKernelGetProcessTime(); send(s, req, 2, 0);
     const int CAP = 131072; u8 *buf = (u8 *)malloc(CAP + 1); int got = 0, need = -1, hdr = 0; uint64_t first = 0;
@@ -337,9 +388,24 @@ static int queryServer(const char *host, int port, Srv *o) {
     int pid = rdVar(); int slen = rdVar(); (void)slen; (void)pid;
     const char *json = (const char *)buf + pos;
     const char *pl = jkey(json, "players");
-    if (pl) { const char *v = jkey(pl, "online"); if (v) o->online = atoi(v); v = jkey(pl, "max"); if (v) o->max = atoi(v); }
-    const char *ve = jkey(json, "version"); o->motd[0][0] = 0;
-    if (ve) { const char *nm = jkey(ve, "name"); if (nm && *nm == '"') { char tmp[64]; tmp[0] = 0; parseStr(nm, tmp, sizeof tmp); strncpy(o->err, "", 1); (void)tmp; } }
+    if (pl) {
+        const char *v = jkey(pl, "online"); if (v) o->online = atoi(v); v = jkey(pl, "max"); if (v) o->max = atoi(v);
+        const char *sm = jkey(pl, "sample");
+        if (sm && *sm == '[') {
+            const char *end = strchr(sm, ']'); const char *q = sm;
+            while (o->nplayers < 12) {
+                const char *k = strstr(q, "\"name\""); if (!k || (end && k > end)) break;
+                const char *val = jkey(k, "name"); if (!val || *val != '"') break;
+                char tmp[40]; tmp[0] = 0; q = parseStr(val, tmp, sizeof tmp); stripMarkers(tmp);
+                strncpy(o->players[o->nplayers], tmp, 23); o->players[o->nplayers][23] = 0; o->nplayers++;
+            }
+        }
+    }
+    const char *ve = jkey(json, "version");
+    if (ve) {
+        const char *nm = jkey(ve, "name"); if (nm && *nm == '"') { o->ver[0] = 0; parseStr(nm, o->ver, sizeof o->ver); stripMarkers(o->ver); }
+        const char *pr = jkey(ve, "protocol"); if (pr) o->proto = atoi(pr);
+    }
     char *mt = (char *)malloc(1024); mt[0] = 0; extractMotd(json, mt, 1024); splitMotd(mt, o->motd); free(mt);
     int lat = first ? (int)((first - ts) / 1000) : 0;
     u8 pp[10] = {9, 1, 0, 0, 0, 0, 0, 0, 0, 0}; uint64_t tp = sceKernelGetProcessTime();
@@ -348,43 +414,61 @@ static int queryServer(const char *host, int port, Srv *o) {
     free(buf); close(s); return 1;
 }
 static void *worker(void *arg) {
-    Srv &s = sv[(int)(intptr_t)arg];
+    Srv *s = (Srv *)arg;
     for (;;) {
-        int g = s.gen; Srv r; memset(&r, 0, sizeof r); int ok = queryServer(s.host, s.port, &r);
-        if (g == s.gen) {
-            s.online = r.online; s.max = r.max; s.ping = r.ping; memcpy(s.motd, r.motd, sizeof s.motd); memcpy(s.err, r.err, sizeof s.err);
-            s.state = ok ? 1 : 2;
+        int g = s->gen; char h[128]; strncpy(h, s->host, 127); h[127] = 0; int pt = s->port;
+        Srv *r = (Srv *)calloc(1, sizeof(Srv)); int ok = queryServer(h, pt, r);
+        if (g == s->gen) {
+            s->online = r->online; s->max = r->max; s->ping = r->ping; s->proto = r->proto; s->nplayers = r->nplayers;
+            memcpy(s->motd, r->motd, sizeof s->motd); memcpy(s->err, r->err, sizeof s->err); memcpy(s->ver, r->ver, sizeof s->ver); memcpy(s->players, r->players, sizeof s->players);
+            if (ok) s->lastOk = sceKernelGetProcessTime();
+            s->state = ok ? 1 : 2;
         }
-        if (s.again) { s.again = 0; continue; }
+        free(r);
+        if (s->again) { s->again = 0; continue; }
         break;
     }
-    s.busy = 0; return 0;
+    int dead = s->dead; s->busy = 0; if (dead) free(s);
+    return 0;
 }
-static void refreshAll() {
-    for (int i = 0; i < nsv; i++) {
-        Srv &s = sv[i]; s.state = 0; s.gen++; s.shown = 0; s.t0 = sceKernelGetProcessTime();
-        if (s.busy) s.again = 1;
-        else { s.busy = 1; pthread_t th; pthread_create(&th, NULL, worker, (void *)(intptr_t)i); pthread_detach(th); }
-    }
+static void refreshOne(Srv *s, bool soft) {
+    s->gen++; if (!soft) { s->state = 0; s->shown = 0; } s->t0 = sceKernelGetProcessTime();
+    if (s->busy) s->again = 1;
+    else { s->busy = 1; pthread_t th; pthread_create(&th, NULL, worker, s); pthread_detach(th); }
 }
-static void addServer(const char *name, const char *hostport) {
-    if (nsv >= 16) return; Srv &s = sv[nsv]; memset(&s, 0, sizeof s);
-    strncpy(s.name, name, 63); strncpy(s.host, hostport, 127); s.port = 25565;
-    char *c = strrchr(s.host, ':'); if (c) { s.port = atoi(c + 1); *c = 0; }
-    nsv++;
+static void refreshAll(bool soft) { for (int i = 0; i < nsv; i++) refreshOne(sv[i], soft); }
+static void trim(char *s) {
+    int n = strlen(s); while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = 0;
+    char *p = s; while (*p == ' ') p++; if (p != s) memmove(s, p, strlen(p) + 1);
+}
+static void parseHostPort(const char *in, char *host, int cap, int *port) {
+    strncpy(host, in, cap - 1); host[cap - 1] = 0; trim(host); *port = 0;
+    char *c = strrchr(host, ':'); if (c && c[1] >= '0' && c[1] <= '9') { *port = atoi(c + 1); *c = 0; }
+}
+static Srv *newServer(const char *name, const char *hostport) {
+    if (nsv >= 16) return 0; Srv *s = (Srv *)calloc(1, sizeof(Srv));
+    parseHostPort(hostport, s->host, sizeof s->host, &s->port);
+    strncpy(s->name, name, 63); trim(s->name); for (char *c = s->name; *c; c++) if (*c == '|') *c = '-';
+    if (!s->name[0]) strncpy(s->name, s->host, 63);
+    sv[nsv++] = s; return s;
+}
+static bool saveServers() {
+    mkdir("/data/mcstatus", 0777);
+    FILE *f = fopen("/data/mcstatus/servers.txt", "w"); if (!f) return false;
+    fprintf(f, "# Name|host[:port]\n");
+    for (int i = 0; i < nsv; i++) { if (sv[i]->port) fprintf(f, "%s|%s:%d\n", sv[i]->name, sv[i]->host, sv[i]->port); else fprintf(f, "%s|%s\n", sv[i]->name, sv[i]->host); }
+    fclose(f); return true;
 }
 static void loadServers() {
     const char *paths[2] = {"/data/mcstatus/servers.txt", "/app0/assets/misc/servers.txt"};
-    for (int k = 0; k < 2 && !nsv; k++) {
+    for (int k = 0; k < 2; k++) {
         FILE *f = fopen(paths[k], "r"); if (!f) continue; char line[256];
         while (fgets(line, sizeof line, f)) {
-            int n = strlen(line); while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ')) line[--n] = 0;
-            if (!n || line[0] == '#') continue;
-            char *bar = strchr(line, '|'); if (bar) { *bar = 0; addServer(line, bar + 1); } else addServer(line, line);
+            trim(line); if (!line[0] || line[0] == '#') continue;
+            char *bar = strchr(line, '|'); if (bar) { *bar = 0; newServer(line, bar + 1); } else newServer(line, line);
         }
-        fclose(f);
+        fclose(f); return;
     }
-    if (!nsv) addServer("SCPStealSMP", "scpstealsmp.mcsh.gg");
 }
 
 // ---------------------------------------------------------------- video
@@ -418,14 +502,27 @@ static float clamp01(float t) { return t < 0 ? 0 : t > 1 ? 1 : t; }
 static float easeOut(float t) { t = clamp01(t); return 1 - powf(1 - t, 3); }
 static float easeBack(float t) { t = clamp01(t); float c1 = 1.70158f, c3 = c1 + 1; return 1 + c3 * powf(t - 1, 3) + c1 * powf(t - 1, 2); }
 
+static u32 *bgFull = 0, *bgSplash = 0;
+static int g_uid = 0; static double g_t0 = 0;
+enum { M_LIST, M_EDIT, M_CONFIRM };
+static int mode = M_LIST, sel = 0, edFocus = 0, edIdx = -1, cfFocus = 1; static bool showDetails = false;
+static char edName[64], edHost[128];
+static bool splashDone = false; static double splashEnd = -1, tMenu = 0;
+static char toastMsg[96]; static double toastT = -100;
+static double btnT[5] = {-10, -10, -10, -10, -10};
+static float scrollY = 0;
+static void toast(const char *m) { snprintf(toastMsg, sizeof toastMsg, "%s", m); toastT = nowS() - g_t0; }
+
 static void bakeBg() {
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
-            u32 s = imDirt.px ? imDirt.px[(y % imDirt.h) * imDirt.w + (x % imDirt.w)] : 0x00302018;
-            if (y >= LIST_TOP && y < LIST_BOT) {
-                u32 r = ((s >> 16) & 255) * 30 / 100, g = ((s >> 8) & 255) * 30 / 100, b = (s & 255) * 30 / 100; s = (r << 16) | (g << 8) | b;
-            }
-            bg[y * W + x] = 0xFF000000 | (s & 0xFFFFFF);
+            u32 s = imDirt.px ? imDirt.px[(y % imDirt.h) * imDirt.w + (x % imDirt.w)] : 0x00302018; s &= 0xFFFFFF;
+            u32 r = (s >> 16) & 255, g = (s >> 8) & 255, b = s & 255;
+            bgFull[y * W + x] = 0xFF000000 | s;
+            int pct = 30; u32 lr = r * pct / 100, lg = g * pct / 100, lb = b * pct / 100;
+            bg[y * W + x] = (y >= LIST_TOP && y < LIST_BOT) ? (0xFF000000 | (lr << 16) | (lg << 8) | lb) : (0xFF000000 | s);
+            float dx = (x - 960) / 960.f, dy = (y - 540) / 540.f; int sp = 90 - (int)((dx * dx + dy * dy) * 45); if (sp < 25) sp = 25; sp = sp * 45 / 100;
+            bgSplash[y * W + x] = 0xFF000000 | ((r * sp / 100) << 16) | ((g * sp / 100) << 8) | (b * sp / 100);
         }
     for (int i = 0; i < 16; i++) {
         int a = 170 - i * 170 / 16;
@@ -436,15 +533,55 @@ static void bakeBg() {
     }
 }
 static const char *spinner(double t) { static const char *d[4] = {"", ".", "..", "..."}; return d[(int)(t * 3) & 3]; }
+static void drawToast(double t) {
+    double a = t - toastT; if (a > 2.6 || a < 0) return;
+    int al = a < 0.2 ? (int)(a / 0.2 * 255) : a > 2.2 ? (int)((2.6 - a) / 0.4 * 255) : 255;
+    drawCentered(toastMsg, W / 2, 1040, 3, 0xFFFF55, al);
+}
+static void drawField(int x, int y, int w, const char *text, bool focus, double t) {
+    fillRect(x, y, w, 72, focus ? 0xFFFFFF : 0xA0A0A0); fillRect(x + 4, y + 4, w - 8, 64, 0x000000);
+    int vis = (w - 40) / (fnt.cw * 4), n = strlen(text); const char *p = n > vis ? text + (n - vis) : text;
+    drawStr(p, x + 16, y + 18, 4, 0xFFFFFF, 255, true);
+    if (focus && ((int)(t * 2) & 1)) drawStr("_", x + 16 + (int)strlen(p) * fnt.cw * 4, y + 18, 4, 0xFFFFFF, 255, true);
+}
+static void drawBtnLabel(int style, const char *label, const char *hint, int bx, int by, int bw, bool enabled, bool pressed, bool focus) {
+    int tex = !enabled ? 2 : (pressed || focus) ? 1 : 0;
+    drawBtn(imBtn[tex], bx, by, bw, 80);
+    u32 col = !enabled ? 0xA0A0A0 : (pressed || focus) ? 0xFFFFA0 : 0xFFFFFF;
+    if (hint) { drawCentered(label, bx + bw / 2, by + 10 + (pressed ? 3 : 0), 4, col); drawCentered(hint, bx + bw / 2, by + 54, 2, enabled ? 0x909090 : 0x606060); }
+    else drawCentered(label, bx + bw / 2, by + 22 + (pressed ? 3 : 0), 4, col);
+    (void)style;
+}
 
+static void drawSplash(double t) {
+    memcpy(bb, bgSplash, (size_t)W * H * 4);
+    float lp = easeBack((float)((t - 0.25) / 0.8)); int la = (int)(clamp01((float)((t - 0.25) / 0.3)) * 255);
+    int size = 512, lx = (W - size) / 2, ly = 130 - (int)(520 * (1 - lp));
+    fillRect(lx + 60, 130 + size - 40, size - 120, 24, 0x000000, (int)(la * 0.45f));
+    blitRegion(imLogo, 0, 0, imLogo.w, imLogo.h, lx, ly, size, size, la);
+    int ta = (int)(clamp01((float)((t - 0.9) / 0.5)) * 255);
+    drawCentered("MC Server Status", W / 2, 700, 5, 0xFFFFFF, ta);
+    drawCentered("Live Minecraft server browser", W / 2, 765, 3, 0xAAAAAA, ta);
+    bool ready = true; for (int i = 0; i < nsv; i++) if (sv[i]->state == 0) ready = false;
+    float target = clamp01((float)((t - 0.6) / 1.8)); if (!ready && target > 0.92f) target = 0.92f; if (ready && t > 2.3) target = 1;
+    static float prog = 0; prog += (target - prog) * 0.12f;
+    int bx = (W - 800) / 2, by = 880;
+    fillRect(bx - 6, by - 6, 812, 36, 0x808080, ta); fillRect(bx - 2, by - 2, 804, 28, 0x000000, ta);
+    fillRect(bx, by, (int)(800 * prog), 24, 0x55FF55, ta); fillRect(bx, by, (int)(800 * prog), 8, 0xAAFFAA, ta);
+    drawCentered(ready ? "Ready" : (nsv ? "Pinging servers..." : "Loading..."), W / 2, 925, 3, 0x888888, ta);
+    if (splashEnd < 0 && t > 2.4 && ready && prog > 0.97f) splashEnd = t; if (splashEnd < 0 && t > 5.0) splashEnd = t;
+    if (splashEnd >= 0) { float f = clamp01((float)((t - splashEnd) / 0.3)); fillRect(0, 0, W, H, 0x000000, (int)(f * 255)); if (f >= 1) { splashDone = true; tMenu = t; } }
+    float f0 = 1 - clamp01((float)(t / 0.4)); if (f0 > 0) fillRect(0, 0, W, H, 0x000000, (int)(f0 * 255));
+}
 
-static float scrollY = 0;
-static void drawScene(double t, int sel, double pressT) {
+static void drawList(double tm, double t) {
     memcpy(bb, bg, (size_t)W * H * 4);
-    // list rows
     cx0 = 0; cy0 = LIST_TOP; cx1 = W; cy1 = LIST_BOT;
+    if (!nsv) {
+        drawCentered("No servers yet", W / 2, 400, 4, 0xFFFFFF); drawCentered("Press Triangle to add one", W / 2, 460, 3, 0xAAAAAA);
+    }
     for (int i = 0; i < nsv; i++) {
-        Srv &s = sv[i]; float p = easeOut((float)((t - (0.45 + i * 0.12)) / 0.5)); if (p <= 0) continue;
+        Srv &s = *sv[i]; float p = easeOut((float)((tm - (0.45 + i * 0.12)) / 0.5)); if (p <= 0) continue;
         int a = (int)(p * 255), x = LIST_X + (int)((1 - p) * 260), y = LIST_TOP + 16 + i * ROW_H - (int)scrollY;
         if (y > LIST_BOT || y + ROW_H < LIST_TOP) continue;
         if (i == sel) { fillRect(x - 4, y - 4, ROW_W + 8, 136, 0x808080, a); fillRect(x, y, ROW_W, 128, 0x000000, a); }
@@ -453,72 +590,184 @@ static void drawScene(double t, int sel, double pressT) {
         drawCentered(ltr, x + 64, y + 28, 8, 0xFFFFFF, a);
         int tx = x + 140;
         drawStr(s.name, tx, y + 4, 4, 0xFFFFFF, a);
-        if (s.state == 0) {
-            char b[32]; snprintf(b, sizeof b, "Pinging%s", spinner(t)); drawStr(b, tx, y + 44, 4, 0xAAAAAA, a);
-        } else if (s.state == 1) {
+        if (s.state == 0) { char b[32]; snprintf(b, sizeof b, "Pinging%s", spinner(t)); drawStr(b, tx, y + 44, 4, 0xAAAAAA, a); }
+        else if (s.state == 1) {
             drawStr(s.motd[0], tx, y + 44, 4, 0xAAAAAA, a); drawStr(s.motd[1], tx, y + 84, 4, 0xAAAAAA, a);
             char c[32]; snprintf(c, sizeof c, "%d/%d", s.online, s.max); drawRight(c, x + ROW_W - 64, y + 4, 4, 0xAAAAAA, a);
             snprintf(c, sizeof c, "%dms", s.ping); drawRight(c, x + ROW_W - 64, y + 44, 3, 0x777777, a);
-        } else {
-            drawStr(s.err[0] ? s.err : "Can't connect to server", tx, y + 44, 4, 0xFF5555, a);
-        }
-        // signal icon
+        } else drawStr(s.err[0] ? s.err : "Can't connect to server", tx, y + 44, 4, 0xFF5555, a);
         int cols = 5; u32 fc = 0;
         if (s.state == 0) { cols = (int)(t * 7) % 6; fc = 0x5C7CFF; }
         else if (s.state == 1) { cols = s.ping <= 150 ? 5 : s.ping <= 300 ? 4 : s.ping <= 600 ? 3 : s.ping <= 1000 ? 2 : 1; fc = s.ping <= 300 ? 0 : s.ping <= 700 ? 0xE8C84A : 0xE05050; }
-        else { fc = 0xAA2222; }
+        else fc = 0xAA2222;
         drawPing(x + ROW_W - 56, y + 4, 40, 32, cols, fc, 0x555555, a);
     }
     cx0 = 0; cy0 = 0; cx1 = W; cy1 = H;
-    // title
-    float tp = easeBack((float)((t - 0.15) / 0.7)); drawCentered("Server Status", W / 2, 70 + (int)(-130 * (1 - tp)), 4, 0xFFFFFF);
-    // buttons
-    const char *lbl[2] = {"Refresh", "Cancel"}; int bw = 400, gap = 16, x0 = (W - 2 * bw - gap) / 2;
-    for (int b = 0; b < 2; b++) {
-        float pb = easeOut((float)((t - 0.85 - b * 0.1) / 0.5)); if (pb <= 0) continue;
-        int by = BTN_Y + (int)((1 - pb) * 220), bx = x0 + b * (bw + gap); bool pressed = b == 0 && (t - pressT) < 0.15;
-        drawBtn(imBtn[pressed ? 1 : 0], bx, by, bw, 80);
-        drawCentered(lbl[b], bx + bw / 2, by + 20 + (pressed ? 4 : 0), 4, pressed ? 0xFFFFA0 : 0xFFFFFF);
+    float tp = easeBack((float)((tm - 0.15) / 0.7)); drawCentered("Server Status", W / 2, 70 + (int)(-130 * (1 - tp)), 4, 0xFFFFFF);
+    static const char *BL[5] = {"Add Server", "Edit", "Delete", "Refresh", "Cancel"}, *BH[5] = {"Triangle", "Square", "R1", "X", "O"};
+    static const int BX[5] = {344, 760, 1176, 552, 968}, BY[5] = {845, 845, 845, 945, 945};
+    for (int b = 0; b < 5; b++) {
+        float pb = easeOut((float)((tm - 0.85 - b * 0.08) / 0.5)); if (pb <= 0) continue;
+        bool en = (b == 1 || b == 2) ? nsv > 0 : true;
+        drawBtnLabel(0, BL[b], BH[b], BX[b], BY[b] + (int)((1 - pb) * 220), 400, en, (t - btnT[b]) < 0.15, false);
     }
-    float hp = clamp01((float)((t - 1.3) / 0.4));
-    if (hp > 0) drawCentered("X Refresh    O Cancel    Up/Down Select", W / 2, 990, 3, 0x888888, (int)(hp * 255));
-    // fade in
-    float f = 1 - clamp01((float)(t / 0.7)); if (f > 0) fillRect(0, 0, W, H, 0x000000, (int)(f * 255));
+    float hp = clamp01((float)((tm - 1.3) / 0.4));
+    if (hp > 0 && (t - toastT) > 2.6) drawCentered("Options  Details      Up/Down  Select", W / 2, 1040, 3, 0x888888, (int)(hp * 255));
+    drawToast(t);
+    float f = 1 - clamp01((float)(tm / 0.7)); if (f > 0) fillRect(0, 0, W, H, 0x000000, (int)(f * 255));
+    if (showDetails && nsv) {
+        Srv &s = *sv[sel]; fillRect(0, 0, W, H, 0x000000, 175);
+        int px = 210, py = 110, pw = 1500, ph = 800;
+        fillRect(px, py, pw, ph, 0x808080); fillRect(px + 4, py + 4, pw - 8, ph - 8, 0x000000, 240);
+        char b[200]; int y = py + 28, x = px + 40;
+        drawStr(s.name, x, y, 5, 0xFFFFFF); y += 70;
+        if (s.port) snprintf(b, sizeof b, "Address: %s:%d", s.host, s.port); else snprintf(b, sizeof b, "Address: %s (auto port)", s.host);
+        drawStr(b, x, y, 3, 0xAAAAAA); y += 44;
+        if (s.state == 1) {
+            snprintf(b, sizeof b, "Version: %s (protocol %d)", s.ver[0] ? s.ver : "unknown", s.proto); drawStr(b, x, y, 3, 0xFFFFFF); y += 40;
+            snprintf(b, sizeof b, "Players: %d / %d", s.online, s.max); drawStr(b, x, y, 3, 0xFFFFFF); y += 40;
+            snprintf(b, sizeof b, "Ping: %d ms    Updated %ds ago", s.ping, (int)((sceKernelGetProcessTime() - s.lastOk) / 1000000)); drawStr(b, x, y, 3, 0xFFFFFF); y += 56;
+            drawStr(s.motd[0], x, y, 3, 0xAAAAAA); y += 36; drawStr(s.motd[1], x, y, 3, 0xAAAAAA); y += 56;
+            if (s.nplayers) {
+                drawStr("Online now:", x, y, 3, 0x55FF55); y += 40;
+                for (int i = 0; i < s.nplayers; i++) drawStr(s.players[i], x + (i % 3) * 460, y + (i / 3) * 36, 3, 0xFFFFFF);
+            } else if (s.online > 0) drawStr("Player names hidden by the server", x, y, 3, 0x777777);
+        } else if (s.state == 2) drawStr(s.err[0] ? s.err : "Offline", x, y, 4, 0xFF5555);
+        else drawStr("Pinging...", x, y, 4, 0xAAAAAA);
+        drawCentered("O  Close", W / 2, py + ph - 56, 3, 0x888888);
+    }
+}
+static void drawEdit(double t) {
+    memcpy(bb, bgFull, (size_t)W * H * 4);
+    drawCentered(edIdx < 0 ? "Add Server" : "Edit Server Info", W / 2, 70, 4, 0xFFFFFF);
+    int fx = (W - 1000) / 2;
+    drawStr("Server Name", fx, 205, 3, 0xA0A0A0); drawField(fx, 245, 1000, edName, edFocus == 0, t);
+    drawStr("Server Address", fx, 365, 3, 0xA0A0A0); drawField(fx, 405, 1000, edHost, edFocus == 1, t);
+    drawStr("host or host:port  (port is optional)", fx, 492, 2, 0x808080);
+    drawBtnLabel(0, "Done", 0, (W - 800) / 2, 620, 800, edHost[0] != 0, false, edFocus == 2);
+    drawBtnLabel(0, "Cancel", 0, (W - 800) / 2, 720, 800, true, false, edFocus == 3);
+    drawCentered("Up/Down  Move      X  Select      O  Cancel", W / 2, 900, 3, 0x888888);
+    drawToast(t);
+}
+static void drawConfirm(double t) {
+    memcpy(bb, bgFull, (size_t)W * H * 4);
+    char b[160]; snprintf(b, sizeof b, "'%s' will be lost forever! (A long time!)", nsv ? sv[sel]->name : "");
+    drawCentered("Are you sure you want to remove this server?", W / 2, 280, 4, 0xFFFFFF); drawCentered(b, W / 2, 345, 3, 0xAAAAAA);
+    drawBtnLabel(0, "Delete", 0, 552, 520, 400, true, false, cfFocus == 0); drawBtnLabel(0, "Cancel", 0, 968, 520, 400, true, false, cfFocus == 1);
+    drawCentered("Left/Right  Move      X  Select      O  Cancel", W / 2, 700, 3, 0x888888);
+    (void)t;
+}
+static void drawCurrent(double t) {
+    if (!splashDone) { drawSplash(t); return; }
+    if (mode == M_EDIT) drawEdit(t); else if (mode == M_CONFIRM) drawConfirm(t); else drawList(t - tMenu, t);
+}
+static void toU16(const char *s, uint16_t *o, int cap) { int i = 0; for (; s[i] && i < cap - 1; i++) o[i] = (u8)s[i]; o[i] = 0; }
+static bool imeText(const char *title, char *buf, int maxLen) {
+    static uint16_t tb[132], tt[64], ph[2]; memset(tb, 0, sizeof tb); memset(tt, 0, sizeof tt); ph[0] = ph[1] = 0;
+    toU16(buf, tb, maxLen + 1); toU16(title, tt, 64);
+    OrbisImeDialogSetting p; memset(&p, 0, sizeof p);
+    p.userId = g_uid; p.type = ORBIS_TYPE_DEFAULT; p.supportedLanguages = 0; p.enterLabel = ORBIS_BUTTON_LABEL_DEFAULT; p.inputMethod = ORBIS__DEFAULT;
+    p.filter = NULL; p.option = 0; p.maxTextLength = maxLen; p.inputTextBuffer = (wchar_t *)tb; p.posx = W / 2.f; p.posy = H / 2.f;
+    p.horizontalAlignment = ORBIS_H_CENTER; p.verticalAlignment = ORBIS_V_CENTER; p.placeholder = (const wchar_t *)ph; p.title = (const wchar_t *)tt;
+    if (sceImeDialogInit(&p, NULL) < 0) { toast("Keyboard not available"); return false; }
+    for (int frames = 0;; frames++) {
+        OrbisDialogStatus st = sceImeDialogGetStatus();
+        if (st == ORBIS_DIALOG_STATUS_STOPPED || (st == ORBIS_DIALOG_STATUS_NONE && frames > 30)) break;
+        drawCurrent(nowS() - g_t0); present();
+    }
+    OrbisDialogResult r; memset(&r, 0, sizeof r); sceImeDialogGetResult(&r); sceImeDialogTerm();
+    if (r.endstatus != ORBIS_DIALOG_OK) return false;
+    int n = 0; for (; tb[n] && n < maxLen; n++) buf[n] = (tb[n] >= 32 && tb[n] < 127) ? (char)tb[n] : '?';
+    buf[n] = 0; return true;
+}
+static void openEdit(int idx) {
+    edIdx = idx; edFocus = 0; mode = M_EDIT;
+    if (idx >= 0) {
+        strncpy(edName, sv[idx]->name, 63); edName[63] = 0;
+        if (sv[idx]->port) snprintf(edHost, sizeof edHost, "%s:%d", sv[idx]->host, sv[idx]->port); else strncpy(edHost, sv[idx]->host, 127);
+    } else { edName[0] = 0; edHost[0] = 0; }
+}
+static void finishEdit() {
+    trim(edHost); trim(edName);
+    if (!edHost[0]) { toast("Enter a server address"); edFocus = 1; return; }
+    if (edIdx < 0) {
+        Srv *s = newServer(edName, edHost); if (!s) { toast("Server list is full (16)"); return; }
+        sel = nsv - 1; refreshOne(s, false); toast(saveServers() ? "Server added" : "Added (could not save to /data)");
+    } else {
+        Srv *s = sv[edIdx]; parseHostPort(edHost, s->host, sizeof s->host, &s->port);
+        strncpy(s->name, edName[0] ? edName : s->host, 63); s->name[63] = 0; for (char *c = s->name; *c; c++) if (*c == '|') *c = '-';
+        refreshOne(s, false); toast(saveServers() ? "Server updated" : "Updated (could not save to /data)");
+    }
+    mode = M_LIST;
+}
+static void deleteSelected() {
+    if (!nsv) return; Srv *d = sv[sel];
+    for (int i = sel; i < nsv - 1; i++) sv[i] = sv[i + 1];
+    nsv--; if (sel >= nsv) sel = nsv > 0 ? nsv - 1 : 0;
+    if (d->busy) d->dead = 1; else free(d);
+    toast(saveServers() ? "Server removed" : "Removed (could not save to /data)");
 }
 
 int main() {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!videoInit()) for (;;) sceKernelSleep(1);
-    bb = (u32 *)malloc((size_t)W * H * 4); bg = (u32 *)malloc((size_t)W * H * 4);
-    loadImg("dirt", imDirt); loadImg("btn_normal", imBtn[0]); loadImg("btn_hover", imBtn[1]); loadImg("btn_disabled", imBtn[2]); loadImg("ping", imPing); loadFont();
+    bb = (u32 *)malloc((size_t)W * H * 4); bg = (u32 *)malloc((size_t)W * H * 4); bgFull = (u32 *)malloc((size_t)W * H * 4); bgSplash = (u32 *)malloc((size_t)W * H * 4);
+    loadImg("dirt", imDirt); loadImg("btn_normal", imBtn[0]); loadImg("btn_hover", imBtn[1]); loadImg("btn_disabled", imBtn[2]); loadImg("ping", imPing); loadImg("logo", imLogo); loadFont();
     ((fnModLoad)sceSysmoduleLoadModuleInternal)(MC_SYSMODULE_NET); sceNetInit(); netPool = ((fnPoolCreate)sceNetPoolCreate)("mcpool", 1024 * 1024, 0);
+    sceSysmoduleLoadModule(ORBIS_SYSMODULE_IME_DIALOG); sceCommonDialogInitialize();
     scePadInit(); OrbisUserServiceInitializeParams up; memset(&up, 0, sizeof up); sceUserServiceInitialize(&up);
-    int uid = 0; sceUserServiceGetInitialUser(&uid); int pad = scePadOpen(uid, 0, 0, NULL);
+    int uid = 0; sceUserServiceGetInitialUser(&uid); g_uid = uid; int pad = scePadOpen(uid, 0, 0, NULL);
     audioInit(uid); loadServers(); bakeBg();
-    double t0 = nowS(), last = 0, pressT = -10, exitAt = -1; int sel = 0; uint32_t prev = 0; bool startPlayed = false;
-    refreshAll();
+    g_t0 = nowS(); double last = 0, exitAt = -1, lastAuto = 0; uint32_t prev = 0; bool startPlayed = false;
+    refreshAll(false);
     for (;;) {
-        double t = nowS() - t0, dt = t - last; last = t; if (dt > 0.1) dt = 0.1;
-        if (!startPlayed && t > 0.15) { play(sStart); startPlayed = true; }
+        double t = nowS() - g_t0, dt = t - last; last = t; if (dt > 0.1) dt = 0.1;
+        if (!startPlayed && t > 0.2) { play(sStart); startPlayed = true; }
         uint32_t btn = 0; OrbisPadData pd; if (pad >= 0 && scePadReadState(pad, &pd) == 0) btn = pd.buttons;
         uint32_t pr = btn & ~prev; prev = btn;
-        if (t > 0.9 && exitAt < 0) {
-            if ((pr & ORBIS_PAD_BUTTON_DOWN) && sel < nsv - 1) { sel++; play(sTick); }
-            if ((pr & ORBIS_PAD_BUTTON_UP) && sel > 0) { sel--; play(sTick); }
-            if (pr & ORBIS_PAD_BUTTON_CROSS) { pressT = t; play(sClick); play(sRefresh, 0.8f); refreshAll(); }
-            if (pr & ORBIS_PAD_BUTTON_CIRCLE) { play(sClick); exitAt = t + 0.25; }
+        if (splashDone && t - tMenu > 0.9 && exitAt < 0) {
+            if (mode == M_LIST && showDetails) {
+                if (pr & (ORBIS_PAD_BUTTON_CIRCLE | ORBIS_PAD_BUTTON_OPTIONS | ORBIS_PAD_BUTTON_CROSS)) { showDetails = false; play(sClick); }
+            } else if (mode == M_LIST) {
+                if ((pr & ORBIS_PAD_BUTTON_DOWN) && sel < nsv - 1) { sel++; play(sTick); }
+                if ((pr & ORBIS_PAD_BUTTON_UP) && sel > 0) { sel--; play(sTick); }
+                if (pr & ORBIS_PAD_BUTTON_CROSS) { btnT[3] = t; play(sClick); play(sRefresh, 0.8f); refreshAll(false); }
+                if (pr & ORBIS_PAD_BUTTON_CIRCLE) { btnT[4] = t; play(sClick); exitAt = t + 0.25; }
+                if (pr & ORBIS_PAD_BUTTON_TRIANGLE) { btnT[0] = t; play(sClick); openEdit(-1); }
+                if ((pr & ORBIS_PAD_BUTTON_SQUARE) && nsv) { btnT[1] = t; play(sClick); openEdit(sel); }
+                if ((pr & ORBIS_PAD_BUTTON_R1) && nsv) { btnT[2] = t; play(sClick); cfFocus = 1; mode = M_CONFIRM; }
+                if ((pr & ORBIS_PAD_BUTTON_OPTIONS) && nsv) { play(sClick); showDetails = true; }
+            } else if (mode == M_EDIT) {
+                if ((pr & ORBIS_PAD_BUTTON_DOWN) && edFocus < 3) { edFocus++; play(sTick); }
+                if ((pr & ORBIS_PAD_BUTTON_UP) && edFocus > 0) { edFocus--; play(sTick); }
+                if (pr & ORBIS_PAD_BUTTON_CIRCLE) { play(sClick); mode = M_LIST; }
+                if (pr & ORBIS_PAD_BUTTON_CROSS) {
+                    play(sClick);
+                    if (edFocus == 0) { char tmp[64]; strcpy(tmp, edName); if (imeText("Server Name", tmp, 40)) { strcpy(edName, tmp); edFocus = 1; } prev = 0; }
+                    else if (edFocus == 1) { char tmp[128]; strcpy(tmp, edHost); if (imeText("Server Address", tmp, 100)) { strcpy(edHost, tmp); edFocus = 2; } prev = 0; }
+                    else if (edFocus == 2) finishEdit();
+                    else mode = M_LIST;
+                }
+            } else if (mode == M_CONFIRM) {
+                if (pr & (ORBIS_PAD_BUTTON_LEFT | ORBIS_PAD_BUTTON_RIGHT | ORBIS_PAD_BUTTON_UP | ORBIS_PAD_BUTTON_DOWN)) { cfFocus ^= 1; play(sTick); }
+                if (pr & ORBIS_PAD_BUTTON_CIRCLE) { play(sClick); mode = M_LIST; }
+                if (pr & ORBIS_PAD_BUTTON_CROSS) { play(sClick); if (cfFocus == 0) deleteSelected(); mode = M_LIST; }
+            }
         }
         if (exitAt > 0 && t > exitAt) exit(0);
         uint64_t nu = sceKernelGetProcessTime();
         for (int i = 0; i < nsv; i++) {
-            Srv &s = sv[i];
+            Srv &s = *sv[i];
             if (s.state == 0 && nu - s.t0 > 10000000ULL) { s.state = 2; strcpy(s.err, "Timed out"); }
-            if (s.state != 0 && !s.shown) { s.shown = 1; if (s.state == 1) play(sBlip); }
+            if (s.state != 0 && !s.shown) { s.shown = 1; if (s.state == 1 && splashDone) play(sBlip); }
         }
+        if (splashDone && t - lastAuto > 45 && mode == M_LIST) { lastAuto = t; refreshAll(true); }
+        if (t - lastAuto > 1000) lastAuto = t;
+        if (sel >= nsv) sel = nsv > 0 ? nsv - 1 : 0;
         float viewH = LIST_BOT - LIST_TOP, content = nsv * ROW_H + 16, maxS = content > viewH ? content - viewH : 0;
         float tgt = sel * ROW_H - (viewH - ROW_H) / 2; if (tgt < 0) tgt = 0; if (tgt > maxS) tgt = maxS;
         scrollY += (tgt - scrollY) * (dt * 12 > 1 ? 1 : dt * 12);
-        drawScene(t, sel, pressT);
+        drawCurrent(t);
         present();
     }
     return 0;

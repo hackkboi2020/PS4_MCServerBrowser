@@ -25,6 +25,15 @@
 #include <orbis/ImeDialog.h>
 #include <orbis/CommonDialog.h>
 #include <sys/stat.h>
+#include <ctype.h>
+#define STBI_NO_STDIO
+#define STBI_NO_LINEAR
+#define STBI_NO_HDR
+#define STBI_NO_SIMD
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_NO_FAILURE_STRINGS
+#include "../third_party/stb_image.h"
 
 #ifndef SO_NOSIGPIPE
 #define SO_NOSIGPIPE 0x00000800
@@ -43,9 +52,9 @@ typedef uint8_t u8;
 
 // ---------------------------------------------------------------- assets
 struct Img { int w, h; u32 *px; };
-struct Font { int cw, ch, first, count; u8 *a; };
+struct Font { int cw, ch, count; u32 *cps; u8 *a; };
 static Img imLogo = {0, 0, 0}, imDirt = {0, 0, 0}, imBtn[3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}, imPing = {0, 0, 0};
-static Font fnt = {0, 0, 32, 0, 0};
+static Font fnt = {0, 0, 0, 0, 0};
 
 static bool loadImg(const char *name, Img &im) {
     char path[128]; snprintf(path, sizeof path, "/app0/assets/images/%s.bin", name);
@@ -61,8 +70,9 @@ static bool loadImg(const char *name, Img &im) {
 }
 static bool loadFont() {
     FILE *f = fopen("/app0/assets/images/font.bin", "rb"); if (!f) return false;
-    uint32_t hd[4]; if (fread(hd, 4, 4, f) != 4) { fclose(f); return false; }
-    fnt.cw = hd[0]; fnt.ch = hd[1]; fnt.first = hd[2]; fnt.count = hd[3];
+    uint32_t hd[3]; if (fread(hd, 4, 3, f) != 3) { fclose(f); return false; }
+    fnt.cw = hd[0]; fnt.ch = hd[1]; fnt.count = hd[2];
+    fnt.cps = (u32 *)malloc((size_t)fnt.count * 4); if (fread(fnt.cps, 4, fnt.count, f) != (size_t)fnt.count) { fclose(f); return false; }
     size_t n = (size_t)fnt.cw * fnt.count * fnt.ch; fnt.a = (u8 *)malloc(n);
     size_t got = fread(fnt.a, 1, n, f); fclose(f); return got == n;
 }
@@ -124,33 +134,65 @@ static void drawPing(int x, int y, int dw, int dh, int fillCols, u32 fillColor, 
 
 static const u32 PAL[16] = {0x000000, 0x0000AA, 0x00AA00, 0x00AAAA, 0xAA0000, 0xAA00AA, 0xFFAA00, 0xAAAAAA,
                             0x555555, 0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF};
+static double g_anim = 0;
+static int hexv(int c) { if (c >= '0' && c <= '9') return c - '0'; if (c >= 'a' && c <= 'f') return c - 'a' + 10; if (c >= 'A' && c <= 'F') return c - 'A' + 10; return -1; }
+static int glyphIdx(u32 cp) {
+    int lo = 0, hi = fnt.count - 1;
+    while (lo <= hi) { int m = (lo + hi) / 2; u32 c = fnt.cps[m]; if (c == cp) return m; if (c < cp) lo = m + 1; else hi = m - 1; }
+    return -1;
+}
+static u32 nextCp(const u8 *&p) {
+    u32 c = *p; if (c < 0x80) { p++; return c; }
+    int n = (c >= 0xF0) ? 3 : (c >= 0xE0) ? 2 : (c >= 0xC0) ? 1 : 0; if (!n) { p++; return '?'; }
+    u32 cp = c & (0x3F >> n); p++;
+    for (int i = 0; i < n; i++) { if ((*p & 0xC0) != 0x80) return '?'; cp = (cp << 6) | (*p & 0x3F); p++; }
+    return cp;
+}
+// Text markers: byte 1 + code char = Minecraft format code (colour, l o n m k r, x-hex); byte 2 + 6 hex digits = RGB colour
 static int textWidth(const char *s, int sc) {
-    int n = 0;
-    for (const u8 *p = (const u8 *)s; *p; p++) { if (*p == 1) { if (p[1]) p++; continue; } n++; }
+    int n = 0; const u8 *p = (const u8 *)s;
+    while (*p) {
+        if (*p == 1) { p++; if (*p) p++; continue; }
+        if (*p == 2) { p++; for (int i = 0; i < 6 && *p; i++) p++; continue; }
+        nextCp(p); n++;
+    }
     return n * fnt.cw * sc;
 }
-static void drawGlyph(int gi, int x, int y, int sc, u32 col, int a) {
-    if (!fnt.a) return;
+static void drawGlyph(int gi, int x, int y, int sc, u32 col, int a, bool italic) {
+    if (!fnt.a || gi < 0) return;
     const u8 *ga = fnt.a + gi * fnt.cw; int stride = fnt.cw * fnt.count;
-    for (int gy = 0; gy < fnt.ch; gy++)
-        for (int gx = 0; gx < fnt.cw; gx++)
-            if (ga[gy * stride + gx] > 127) fillRect(x + gx * sc, y + gy * sc, sc, sc, col, a);
+    for (int gy = 0; gy < fnt.ch; gy++) {
+        int dx = italic ? (fnt.ch - 1 - gy) * sc / 8 : 0;
+        for (int gx = 0; gx < fnt.cw; gx++) if (ga[gy * stride + gx] > 127) fillRect(x + gx * sc + dx, y + gy * sc, sc, sc, col, a);
+    }
 }
 static void drawStr(const char *s, int x, int y, int sc, u32 col, int a = 255, bool shadow = true) {
+    static const char *obf = "!#$%&*+<>?@ABCDEFGHJKLMNPQRSTUVWXYZabcdefghkmnpqrstuvwxyz0123456789"; const int nobf = strlen(obf);
     for (int pass = shadow ? 0 : 1; pass < 2; pass++) {
-        u32 c = col; int px = x + (pass == 0 ? sc : 0), py = y + (pass == 0 ? sc : 0);
-        for (const u8 *p = (const u8 *)s; *p; p++) {
+        u32 c = col; bool B = false, I = false, U = false, S = false, O = false; int px = x + (pass == 0 ? sc : 0), py = y + (pass == 0 ? sc : 0), k = 0;
+        const u8 *p = (const u8 *)s;
+        while (*p) {
             if (*p == 1) {
-                char k = p[1]; if (!k) break; p++;
-                if (k >= '0' && k <= '9') c = PAL[k - '0'];
-                else if (k >= 'a' && k <= 'f') c = PAL[10 + k - 'a'];
-                else if (k == 'r') c = col;
+                p++; int code = tolower(*p); if (!code) break; p++;
+                if (code >= '0' && code <= '9') { c = PAL[code - '0']; B = I = U = S = O = false; }
+                else if (code >= 'a' && code <= 'f') { c = PAL[10 + code - 'a']; B = I = U = S = O = false; }
+                else if (code == 'l') B = true; else if (code == 'o') I = true; else if (code == 'n') U = true; else if (code == 'm') S = true; else if (code == 'k') O = true;
+                else if (code == 'r') { c = col; B = I = U = S = O = false; }
+                else if (code == 'x') {
+                    const u8 *q = p; u32 rgb = 0; int ok = 0;
+                    for (int i = 0; i < 6; i++) { if (q[0] == 1 && q[1] && hexv(q[1]) >= 0) { rgb = (rgb << 4) | hexv(q[1]); q += 2; ok++; } else break; }
+                    if (ok == 6) { c = rgb; p = q; B = I = U = S = O = false; }
+                }
                 continue;
             }
-            int gi = (*p >= 32 && *p < 127) ? *p - 32 : '?' - 32;
+            if (*p == 2) { p++; u32 rgb = 0; for (int i = 0; i < 6 && *p; i++) { int h = hexv(*p); rgb = (rgb << 4) | (h < 0 ? 0 : h); p++; } c = rgb; continue; }
+            u32 cp = nextCp(p); int gi = glyphIdx(cp); if (gi < 0) gi = glyphIdx('?');
+            if (O && cp != ' ') { unsigned hs = (unsigned)k * 2654435761u + (unsigned)(g_anim * 14) * 40503u + (unsigned)px * 7u; gi = glyphIdx(obf[(hs >> 8) % nobf]); }
             u32 cc = pass == 0 ? ((c >> 2) & 0x3F3F3F) : c;
-            drawGlyph(gi, px, py, sc, cc, a);
-            px += fnt.cw * sc;
+            drawGlyph(gi, px, py, sc, cc, a, I); if (B) drawGlyph(gi, px + sc, py, sc, cc, a, I);
+            if (U) fillRect(px, py + (fnt.ch - 1) * sc, fnt.cw * sc, sc, cc, a);
+            if (S) fillRect(px, py + 4 * sc, fnt.cw * sc, sc, cc, a);
+            px += fnt.cw * sc; k++;
         }
     }
 }
@@ -242,7 +284,7 @@ static void audioInit(int userId) {
     sOk = mkSnd(330, fOk, 0.6f); sDel = mkSnd(300, fDel, 0.6f); sErr = mkSnd(200, fErr, 0.5f); sType = mkSnd(40, fType, 0.4f);
     mf = fopen("/app0/assets/audio/music.adpcm", "rb"); if (mf) setvbuf(mf, NULL, _IOFBF, 131072);
     if (sceAudioOutInit() != 0) return;
-    audH = sceAudioOutOpen(userId, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, 256, 48000, ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
+    audH = sceAudioOutOpen(ORBIS_USER_SERVICE_USER_ID_SYSTEM, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, 256, 48000, ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
     if (audH < 0) return;
     pthread_t th; pthread_create(&th, NULL, audioThread, NULL); pthread_detach(th);
 }
@@ -251,7 +293,7 @@ static void audioInit(int userId) {
 struct Srv {
     char name[64], host[128]; int port;  // port 0 = automatic (SRV lookup, then 25565)
     volatile int state;                  // 0 pending, 1 online, 2 offline
-    int online, max, ping, proto, nplayers; char motd[2][200]; char err[64], ver[64]; char players[12][24];
+    int online, max, ping, proto, nplayers; char motd[2][512]; char err[64], ver[64]; char players[12][24]; u32 iconPx[64 * 64]; int hasIcon;
     volatile int gen, busy, again, dead; uint64_t t0, lastOk; int shown;
 };
 static Srv *sv[16]; static int nsv = 0;
@@ -284,10 +326,15 @@ static const char *parseStr(const char *p, char *out, int cap) {
                 unsigned v = 0; int k = 1;
                 for (; k <= 4 && p[k]; k++) { char h = p[k]; v <<= 4; v |= (h >= '0' && h <= '9') ? h - '0' : (h >= 'a' && h <= 'f') ? h - 'a' + 10 : (h >= 'A' && h <= 'F') ? h - 'A' + 10 : 0; }
                 p += k;
-                if (v == 0xA7) put(out, cap, 1); else if (v >= 32 && v < 127) put(out, cap, (char)v); else put(out, cap, '?');
+                if (v == 0xA7) put(out, cap, 1);
+                else if (v >= 32 && v < 128) put(out, cap, (char)v);
+                else if (v >= 0xD800 && v <= 0xDBFF) put(out, cap, '?');
+                else if (v >= 0xDC00 && v <= 0xDFFF) { }
+                else if (v < 0x800) { put(out, cap, (char)(0xC0 | (v >> 6))); put(out, cap, (char)(0x80 | (v & 0x3F))); }
+                else { put(out, cap, (char)(0xE0 | (v >> 12))); put(out, cap, (char)(0x80 | ((v >> 6) & 0x3F))); put(out, cap, (char)(0x80 | (v & 0x3F))); }
             } else { if (c >= 32) put(out, cap, c); p++; }
         } else if (c == 0xC2 && (u8)p[1] == 0xA7) { put(out, cap, 1); p += 2; }
-        else if (c >= 0x80) { put(out, cap, '?'); p++; while (((u8)*p & 0xC0) == 0x80) p++; }
+        else if (c >= 0x80) { put(out, cap, (char)c); p++; }
         else { if (c >= 32) put(out, cap, c); p++; }
     }
     if (*p == '"') p++;
@@ -302,34 +349,89 @@ static char colorCode(const char *name) {
     for (int i = 0; i < 16; i++) if (!strcmp(name, nm[i])) return i < 10 ? '0' + i : 'a' + i - 10;
     return 0;
 }
+struct Sty { char pal; char hex[8]; signed char b, i, u, s, o; };
+static void skipWs(const char *&p) { while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++; }
+static void skipValue(const char *&p) {
+    skipWs(p);
+    if (*p == '"') { p++; while (*p && *p != '"') { if (*p == '\\' && p[1]) p++; p++; } if (*p) p++; return; }
+    if (*p == '{' || *p == '[') {
+        int d = 0; bool in = false;
+        for (; *p; p++) {
+            if (in) { if (*p == '\\' && p[1]) p++; else if (*p == '"') in = false; }
+            else { if (*p == '"') in = true; else if (*p == '{' || *p == '[') d++; else if (*p == '}' || *p == ']') { d--; if (!d) { p++; break; } } }
+        }
+        return;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']') p++;
+}
+static void setColor(Sty &st, const char *name) {
+    if (name[0] == '#' && strlen(name) == 7) { memcpy(st.hex, name + 1, 6); st.hex[6] = 0; st.pal = 0; }
+    else { char c = colorCode(name); if (c) { st.pal = c; st.hex[0] = 0; } }
+}
+static void emitSty(const Sty &st, const char *txt, char *out, int cap, bool &last) {
+    bool styled = st.pal || st.hex[0] || st.b > 0 || st.i > 0 || st.u > 0 || st.s > 0 || st.o > 0;
+    if (styled || last) {
+        put(out, cap, 1); put(out, cap, 'r');
+        if (st.pal) { put(out, cap, 1); put(out, cap, st.pal); } else if (st.hex[0]) { put(out, cap, 2); for (int i = 0; i < 6; i++) put(out, cap, st.hex[i]); }
+        if (st.b > 0) { put(out, cap, 1); put(out, cap, 'l'); } if (st.i > 0) { put(out, cap, 1); put(out, cap, 'o'); }
+        if (st.u > 0) { put(out, cap, 1); put(out, cap, 'n'); } if (st.s > 0) { put(out, cap, 1); put(out, cap, 'm'); }
+        if (st.o > 0) { put(out, cap, 1); put(out, cap, 'k'); }
+    }
+    for (const char *q = txt; *q; q++) put(out, cap, *q);
+    last = styled;
+}
+static void walkComp(const char *&p, Sty st, char *out, int cap, int depth, bool &last) {
+    skipWs(p);
+    if (depth > 8) { skipValue(p); return; }
+    if (*p == '"') { char tmp[700]; tmp[0] = 0; p = parseStr(p, tmp, sizeof tmp); emitSty(st, tmp, out, cap, last); return; }
+    if (*p == '[') {
+        p++;
+        for (;;) { skipWs(p); if (*p == ']') { p++; break; } if (!*p) break; walkComp(p, st, out, cap, depth + 1, last); skipWs(p); if (*p == ',') p++; }
+        return;
+    }
+    if (*p == '{') {
+        p++; const char *textP = 0, *extraP = 0; Sty me = st;
+        for (;;) {
+            skipWs(p); if (*p == '}') { p++; break; } if (*p != '"') break;
+            char key[24]; key[0] = 0; p = parseStr(p, key, sizeof key); skipWs(p); if (*p == ':') p++; skipWs(p);
+            bool tv = (*p == 't') || (*p == '"' && p[1] == 't');
+            if (!strcmp(key, "text")) { textP = p; skipValue(p); }
+            else if (!strcmp(key, "extra")) { extraP = p; skipValue(p); }
+            else if (!strcmp(key, "color")) { if (*p == '"') { char c[24]; c[0] = 0; p = parseStr(p, c, sizeof c); setColor(me, c); } else skipValue(p); }
+            else if (!strcmp(key, "bold")) { me.b = tv; skipValue(p); }
+            else if (!strcmp(key, "italic")) { me.i = tv; skipValue(p); }
+            else if (!strcmp(key, "underlined")) { me.u = tv; skipValue(p); }
+            else if (!strcmp(key, "strikethrough")) { me.s = tv; skipValue(p); }
+            else if (!strcmp(key, "obfuscated")) { me.o = tv; skipValue(p); }
+            else skipValue(p);
+            skipWs(p); if (*p == ',') p++;
+        }
+        if (textP && *textP == '"') { char tmp[700]; tmp[0] = 0; parseStr(textP, tmp, sizeof tmp); emitSty(me, tmp, out, cap, last); }
+        if (extraP) { const char *q = extraP; walkComp(q, me, out, cap, depth + 1, last); }
+        return;
+    }
+    skipValue(p);
+}
 static void extractMotd(const char *j, char *out, int cap) {
     out[0] = 0; const char *p = jkey(j, "description"); if (!p) return;
-    if (*p == '"') { parseStr(p, out, cap); return; }
-    if (*p != '{') return;
-    const char *e = p; int d = 0; bool in = false;
-    for (; *e; e++) {
-        if (in) { if (*e == '\\' && e[1]) e++; else if (*e == '"') in = false; }
-        else { if (*e == '"') in = true; else if (*e == '{') d++; else if (*e == '}') { d--; if (!d) { e++; break; } } }
-    }
-    int len = e - p; if (len > 16000) len = 16000;
-    char *buf = (char *)malloc(len + 1); memcpy(buf, p, len); buf[len] = 0;
-    const char *q = buf; char pend = 0;
-    while (*q) {
-        const char *t = strstr(q, "\"text\""), *c = strstr(q, "\"color\"");
-        bool isColor = c && (!t || c < t); const char *k = isColor ? c : t; if (!k) break;
-        k += isColor ? 7 : 6; while (*k == ' ' || *k == ':') k++;
-        if (*k != '"') { q = k; continue; }
-        if (isColor) { char tmp[40]; tmp[0] = 0; q = parseStr(k, tmp, sizeof tmp); pend = colorCode(tmp); }
-        else { if (pend) { put(out, cap, 1); put(out, cap, pend); pend = 0; } q = parseStr(k, out, cap); }
-    }
-    free(buf);
+    Sty st; memset(&st, 0, sizeof st); bool last = false; walkComp(p, st, out, cap, 0, last);
 }
-static void splitMotd(const char *m, char l[2][200]) {
+static void cleanLine(char *l) {  // drop leading/trailing spaces (keeping format markers)
+    char *w = l; bool lead = true; u8 *r = (u8 *)l;
+    while (*r) {
+        if (*r == 1) { *w++ = *r++; if (*r) *w++ = *r++; continue; }
+        if (*r == 2) { *w++ = *r++; for (int i = 0; i < 6 && *r; i++) *w++ = *r++; continue; }
+        if (lead && *r == ' ') { r++; continue; }
+        lead = false; *w++ = *r++;
+    }
+    *w = 0; int n = strlen(l); while (n > 0 && l[n - 1] == ' ') l[--n] = 0;
+}
+static void splitMotd(const char *m, char l[2][512]) {
     l[0][0] = l[1][0] = 0; const char *nl = strchr(m, '\n');
-    int n0 = nl ? (int)(nl - m) : (int)strlen(m); if (n0 > 199) n0 = 199;
+    int n0 = nl ? (int)(nl - m) : (int)strlen(m); if (n0 > 511) n0 = 511;
     memcpy(l[0], m, n0); l[0][n0] = 0;
-    if (nl) { strncpy(l[1], nl + 1, 199); l[1][199] = 0; char *z = strchr(l[1], '\n'); if (z) *z = 0; }
-    for (int i = 0; i < 2; i++) { char *s = l[i]; while (*s == ' ') s++; memmove(l[i], s, strlen(s) + 1); int n = strlen(l[i]); while (n > 0 && l[i][n - 1] == ' ') l[i][--n] = 0; }
+    if (nl) { strncpy(l[1], nl + 1, 511); l[1][511] = 0; char *z = strchr(l[1], '\n'); if (z) *z = 0; }
+    cleanLine(l[0]); cleanLine(l[1]);
 }
 
 // ---- DNS over UDP (fallback when the system resolver fails; also used for SRV records)
@@ -385,6 +487,33 @@ static bool resolveHost(const char *host, uint32_t *ip) {
     return dnsQuery(host, 1, ip, 0, 0, 0);
 }
 
+static int b64val(int c) { if (c >= 'A' && c <= 'Z') return c - 'A'; if (c >= 'a' && c <= 'z') return c - 'a' + 26; if (c >= '0' && c <= '9') return c - '0' + 52; if (c == '+' || c == '-') return 62; if (c == '/' || c == '_') return 63; return -1; }
+static int b64decode(const char *p, u8 *out, int cap) {
+    int n = 0, acc = 0, bits = 0;
+    for (; *p && *p != '"'; p++) {
+        if (*p == '\\') { if (p[1]) p++; continue; }
+        int v = b64val((u8)*p); if (v < 0) continue;
+        acc = ((acc << 6) | v) & 0xFFFFFF; bits += 6; if (bits >= 8) { bits -= 8; if (n < cap) out[n++] = (acc >> bits) & 255; }
+    }
+    return n;
+}
+static bool decodeIcon(const u8 *data, int n, u32 *out) {  // PNG or JPEG, any size -> 64x64 ARGB
+    int w = 0, h = 0, ch = 0; u8 *px = stbi_load_from_memory(data, n, &w, &h, &ch, 4); if (!px) return false;
+    if (w < 1 || h < 1) { stbi_image_free(px); return false; }
+    for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) { u8 *q = px + ((size_t)(y * h / 64) * w + (x * w / 64)) * 4; out[y * 64 + x] = ((u32)q[3] << 24) | ((u32)q[0] << 16) | ((u32)q[1] << 8) | q[2]; }
+    stbi_image_free(px); return true;
+}
+static void loadCustomIcon(const char *name, Srv *r) {  // /data/mcstatus/icons/<name>.png|jpg|jpeg overrides the server's own icon
+    char safe[64]; int n = 0; for (const char *c = name; *c && n < 60; c++) safe[n++] = (isalnum((u8)*c) || *c == '-' || *c == '_') ? *c : '_'; safe[n] = 0;
+    static const char *ext[3] = {"png", "jpg", "jpeg"};
+    for (int e = 0; e < 3; e++) {
+        char path[160]; snprintf(path, sizeof path, "/data/mcstatus/icons/%s.%s", safe, ext[e]);
+        FILE *f = fopen(path, "rb"); if (!f) continue;
+        fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+        if (sz > 0 && sz < 8 * 1024 * 1024) { u8 *b = (u8 *)malloc(sz); if (fread(b, 1, sz, f) == (size_t)sz && decodeIcon(b, (int)sz, r->iconPx)) r->hasIcon = 1; free(b); }
+        fclose(f); if (r->hasIcon) return;
+    }
+}
 static int queryServer(const char *host, int port, Srv *o) {
     o->err[0] = 0; char connHost[128]; strncpy(connHost, host, 127); connHost[127] = 0; int cport = port ? port : 25565;
     if (!port && inet_addr(host) == (in_addr_t)-1) {
@@ -441,7 +570,12 @@ static int queryServer(const char *host, int port, Srv *o) {
         const char *nm = jkey(ve, "name"); if (nm && *nm == '"') { o->ver[0] = 0; parseStr(nm, o->ver, sizeof o->ver); stripMarkers(o->ver); }
         const char *pr = jkey(ve, "protocol"); if (pr) o->proto = atoi(pr);
     }
-    char *mt = (char *)malloc(1024); mt[0] = 0; extractMotd(json, mt, 1024); splitMotd(mt, o->motd); free(mt);
+    const char *fv = jkey(json, "favicon");
+    if (fv && *fv == '"') {
+        const char *b64 = strstr(fv, "base64,");
+        if (b64 && b64 - fv < 80) { b64 += 7; size_t cap2 = strlen(b64) * 3 / 4 + 16; if (cap2 < 600000) { u8 *raw = (u8 *)malloc(cap2); int n2 = b64decode(b64, raw, (int)cap2); if (n2 > 8 && decodeIcon(raw, n2, o->iconPx)) o->hasIcon = 1; free(raw); } }
+    }
+    char *mt = (char *)malloc(4096); mt[0] = 0; extractMotd(json, mt, 4096); splitMotd(mt, o->motd); free(mt);
     int lat = first ? (int)((first - ts) / 1000) : 0;
     u8 pp[10] = {9, 1, 0, 0, 0, 0, 0, 0, 0, 0}; uint64_t tp = sceKernelGetProcessTime();
     if (send(s, pp, 10, 0) == 10) { u8 rb[16]; int r = recv(s, rb, 16, 0); if (r >= 2) lat = (int)((sceKernelGetProcessTime() - tp) / 1000); }
@@ -452,10 +586,11 @@ static void *worker(void *arg) {
     Srv *s = (Srv *)arg;
     for (;;) {
         int g = s->gen; char h[128]; strncpy(h, s->host, 127); h[127] = 0; int pt = s->port;
-        Srv *r = (Srv *)calloc(1, sizeof(Srv)); int ok = queryServer(h, pt, r);
+        Srv *r = (Srv *)calloc(1, sizeof(Srv)); int ok = queryServer(h, pt, r); loadCustomIcon(s->name, r);
         if (g == s->gen) {
             s->online = r->online; s->max = r->max; s->ping = r->ping; s->proto = r->proto; s->nplayers = r->nplayers;
             memcpy(s->motd, r->motd, sizeof s->motd); memcpy(s->err, r->err, sizeof s->err); memcpy(s->ver, r->ver, sizeof s->ver); memcpy(s->players, r->players, sizeof s->players);
+            if (r->hasIcon) { memcpy(s->iconPx, r->iconPx, sizeof s->iconPx); s->hasIcon = 1; } else if (ok) s->hasIcon = 0;
             if (ok) s->lastOk = sceKernelGetProcessTime();
             s->state = ok ? 1 : 2;
         }
@@ -640,11 +775,17 @@ static void drawSplash(double t) {
     if (splashEnd < 0 && t > 6.9 && ready && prog > 0.98f) splashEnd = t; if (splashEnd < 0 && t > 10.0) splashEnd = t;
     if (splashEnd >= 0) {
         float f = clamp01((float)((t - splashEnd) / 0.5)); fillRect(0, 0, W, H, 0x000000, (int)(f * 255));
-        if (f >= 1) { splashDone = true; tMenu = t; play(sWhoosh); mtarget = musicOn ? 0.32f : 0.f; }
+        if (f >= 1) { splashDone = true; tMenu = t; play(sWhoosh); mtarget = musicOn ? 0.32f : 0.f; if (audH < 0) toast("Audio failed to open"); else if (!mf) toast("Music file missing"); }
     }
     float f0 = 1 - clamp01((float)(t / 0.6)); if (f0 > 0) fillRect(0, 0, W, H, 0x000000, (int)(f0 * 255));
 }
 
+static void drawMotdLine(const char *s, int x, int y, int availW, u32 col, int a, double t, int phase) {
+    if (!s[0]) return; int w = textWidth(s, 4);
+    if (w <= availW) { drawStr(s, x, y, 4, col, a); return; }
+    int sx0 = cx0, sx1 = cx1; cx0 = x; cx1 = x + availW; int gap = 120; float off = fmodf((float)t * 70.f + phase * 37, (float)(w + gap));
+    drawStr(s, x - (int)off, y, 4, col, a); drawStr(s, x - (int)off + w + gap, y, 4, col, a); cx0 = sx0; cx1 = sx1;
+}
 static void drawList(double tm, double t) {
     memcpy(bb, bg, (size_t)W * H * 4);
     cx0 = 0; cy0 = LIST_TOP; cx1 = W; cy1 = LIST_BOT;
@@ -656,14 +797,17 @@ static void drawList(double tm, double t) {
         int a = (int)(p * 255), x = LIST_X + (int)((1 - p) * 260), y = LIST_TOP + 16 + i * ROW_H - (int)scrollY;
         if (y > LIST_BOT || y + ROW_H < LIST_TOP) continue;
         if (i == sel) { fillRect(x - 4, y - 4, ROW_W + 8, 136, 0x808080, a); fillRect(x, y, ROW_W, 128, 0x000000, a); }
-        blitRegion(imDirt, 0, 0, imDirt.w, imDirt.h, x, y, 128, 128, s.state == 2 ? a / 2 : a);
-        char ltr[2] = {(char)((s.name[0] >= 'a' && s.name[0] <= 'z') ? s.name[0] - 32 : s.name[0]), 0};
-        drawCentered(ltr, x + 64, y + 28, 8, 0xFFFFFF, a);
+        if (s.hasIcon) { Img ic = {64, 64, s.iconPx}; blitRegion(ic, 0, 0, 64, 64, x, y, 128, 128, s.state == 2 ? a / 2 : a); }
+        else {
+            blitRegion(imDirt, 0, 0, imDirt.w, imDirt.h, x, y, 128, 128, s.state == 2 ? a / 2 : a);
+            char ltr[2] = {(char)((s.name[0] >= 'a' && s.name[0] <= 'z') ? s.name[0] - 32 : s.name[0]), 0};
+            drawCentered(ltr, x + 64, y + 28, 8, 0xFFFFFF, a);
+        }
         int tx = x + 140;
         drawStr(s.name, tx, y + 4, 4, 0xFFFFFF, a);
         if (s.state == 0) { char b[32]; snprintf(b, sizeof b, "Pinging%s", spinner(t)); drawStr(b, tx, y + 44, 4, 0xAAAAAA, a); }
         else if (s.state == 1) {
-            drawStr(s.motd[0], tx, y + 44, 4, 0xAAAAAA, a); drawStr(s.motd[1], tx, y + 84, 4, 0xAAAAAA, a);
+            drawMotdLine(s.motd[0], tx, y + 44, ROW_W - 280, 0xAAAAAA, a, t, i); drawMotdLine(s.motd[1], tx, y + 84, ROW_W - 164, 0xAAAAAA, a, t, i + 3);
             char c[32]; snprintf(c, sizeof c, "%d/%d", s.online, s.max); drawRight(c, x + ROW_W - 64, y + 4, 4, 0xAAAAAA, a);
             snprintf(c, sizeof c, "%dms", s.ping); drawRight(c, x + ROW_W - 64, y + 44, 3, 0x777777, a);
         } else drawStr(s.err[0] ? s.err : "Can't connect to server", tx, y + 44, 4, 0xFF5555, a);
@@ -789,10 +933,10 @@ int main() {
     scePadInit(); OrbisUserServiceInitializeParams up; memset(&up, 0, sizeof up); up.priority = ORBIS_KERNEL_PRIO_FIFO_LOWEST; sceUserServiceInitialize(&up);
     int uid = 0; sceUserServiceGetInitialUser(&uid); g_uid = uid; int pad = scePadOpen(uid, 0, 0, NULL); double padTry = 0;
     audioInit(uid); loadServers(); bakeBg();
-    g_t0 = nowS(); double last = 0, exitAt = -1, lastAuto = 0; uint32_t prev = 0; bool startPlayed = false;
+    g_t0 = nowS(); double last = 0, exitAt = -1, lastAuto = 0, lastSel = 0; uint32_t prev = 0; bool startPlayed = false;
     refreshAll(false);
     for (;;) {
-        double t = nowS() - g_t0, dt = t - last; last = t; if (dt > 0.1) dt = 0.1;
+        double t = nowS() - g_t0, dt = t - last; last = t; if (dt > 0.1) dt = 0.1; g_anim = t;
         if (!startPlayed && t > 0.2) { play(sStart); startPlayed = true; }
         if (pad < 0 && t - padTry > 1.0) { padTry = t; pad = scePadOpen(uid, 0, 0, NULL); }
         uint32_t btn = 0; OrbisPadData pd; memset(&pd, 0, sizeof pd); if (pad >= 0) { scePadReadState(pad, &pd); btn = pd.buttons; }
@@ -836,6 +980,7 @@ int main() {
             if (s.state != 0 && !s.shown) { s.shown = 1; if (s.state == 1 && splashDone) play(sBlip); }
         }
         if (splashDone && t - lastAuto > 45 && mode == M_LIST) { lastAuto = t; refreshAll(true); }
+        if (splashDone && mode == M_LIST && nsv && t - lastSel > 5) { lastSel = t; refreshOne(sv[sel], true); }
         if (t - lastAuto > 1000) lastAuto = t;
         if (sel >= nsv) sel = nsv > 0 ? nsv - 1 : 0;
         float viewH = LIST_BOT - LIST_TOP, content = nsv * ROW_H + 16, maxS = content > viewH ? content - viewH : 0;

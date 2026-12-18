@@ -1,5 +1,5 @@
 TITLE      := MC Server Status
-VERSION    := 1.20
+VERSION    := 1.30
 TITLE_ID   := MCST00001
 CONTENT_ID := IV0000-MCST00001_00-MCSERVERSTATUS01
 LIBS       := -lc -lkernel -lc++ -lSceVideoOut -lScePad -lSceUserService -lSceAudioOut -lSceNet -lSceSysmodule -lSceImeDialog -lSceCommonDialog

@@ -157,12 +157,13 @@ static void drawStr(const char *s, int x, int y, int sc, u32 col, int a = 255, b
 static void drawCentered(const char *s, int cx, int y, int sc, u32 col, int a = 255) { drawStr(s, cx - textWidth(s, sc) / 2, y, sc, col, a); }
 static void drawRight(const char *s, int rx, int y, int sc, u32 col, int a = 255) { drawStr(s, rx - textWidth(s, sc), y, sc, col, a); }
 
-// ---------------------------------------------------------------- audio (synthesised, no external files)
+// ---------------------------------------------------------------- audio (synthesised sfx + ADPCM music stream)
 struct Snd { int16_t *d; int n; };
 struct Voice { const Snd *s; int pos; float vol; };
-static Snd sClick, sTick, sRefresh, sStart, sBlip;
-static Voice vc[6];
+static Snd sClick, sTick, sRefresh, sStart, sBlip, sLand, sWhoosh, sOk, sDel, sErr, sType;
+static Voice vc[8];
 static int audH = -1;
+static bool musicOn = true; static float mvol = 0, mtarget = 0;
 typedef float (*SynthFn)(float t, float dur);
 static float frand() { return (float)rand() / 2147483647.0f * 2.f - 1.f; }
 static Snd mkSnd(int ms, SynthFn fn, float gain) {
@@ -175,8 +176,14 @@ static Snd mkSnd(int ms, SynthFn fn, float gain) {
 }
 static float fClick(float t, float) { return expf(-t * 70) * (0.8f * sinf(6.2832f * 200 * t) + 0.35f * frand()); }
 static float fTick(float t, float) { return expf(-t * 150) * sinf(6.2832f * 880 * t); }
+static float fType(float t, float) { return expf(-t * 220) * (sinf(6.2832f * 1500 * t) + 0.3f * frand()); }
 static float fRefresh(float t, float d) { return sinf(3.1416f * t / d) * (0.5f * sinf(6.2832f * (300 * t + 700 * t * t / d)) + 0.25f * frand()); }
+static float fWhoosh(float t, float d) { float e = sinf(3.1416f * t / d); return e * e * (0.35f * sinf(6.2832f * (180 * t + 900 * t * t / d)) + 0.3f * frand()); }
 static float fBlip(float t, float) { return expf(-t * 35) * sinf(6.2832f * 1175 * t); }
+static float fLand(float t, float) { return expf(-t * 13) * (sinf(6.2832f * (70 - 30 * t) * t) + 0.9f * frand() * expf(-t * 45)); }
+static float fOk(float t, float) { return t < 0.11f ? sinf(6.2832f * 784 * t) * expf(-t * 10) : sinf(6.2832f * 1175 * (t - 0.11f)) * expf(-(t - 0.11f) * 9); }
+static float fDel(float t, float) { return expf(-t * 8) * sinf(6.2832f * (520 * t - 900 * t * t)); }
+static float fErr(float t, float) { return expf(-t * 14) * (fmodf(t * 110, 1.f) < 0.5f ? 1.f : -1.f) * 0.7f; }
 static float fStart(float t, float) {
     static const float fr[4] = {523.25f, 659.25f, 783.99f, 1046.5f}; float v = 0;
     for (int k = 0; k < 4; k++) { float tt = t - k * 0.11f; if (tt >= 0) v += expf(-tt * 5) * (sinf(6.2832f * fr[k] * tt) + 0.3f * sinf(12.566f * fr[k] * tt)) * 0.35f; }
@@ -184,20 +191,46 @@ static float fStart(float t, float) {
 }
 static void play(const Snd &s, float vol = 1.f) {
     if (audH < 0) return;
-    for (int i = 0; i < 6; i++) if (!vc[i].s) { vc[i].pos = 0; vc[i].vol = vol; vc[i].s = &s; return; }
+    for (int i = 0; i < 8; i++) if (!vc[i].s) { vc[i].pos = 0; vc[i].vol = vol; vc[i].s = &s; return; }
+}
+// IMA ADPCM stereo stream, 1024-frame blocks of 1032 bytes (see tools/ in the repo notes)
+static FILE *mf = 0; static int16_t mblk[1024 * 2]; static int mpos = 1024;
+static const int stepTab[89] = {7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767};
+static const int idxTab[16] = {-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8};
+static void musicNext() {
+    u8 b[1032];
+    if (fread(b, 1, 1032, mf) != 1032) { fseek(mf, 0, SEEK_SET); if (fread(b, 1, 1032, mf) != 1032) { memset(mblk, 0, sizeof mblk); mpos = 0; return; } }
+    int pred[2], idx[2];
+    for (int c = 0; c < 2; c++) { pred[c] = (int16_t)(b[c * 4] | (b[c * 4 + 1] << 8)); idx[c] = b[c * 4 + 2]; if (idx[c] > 88) idx[c] = 88; }
+    for (int f = 0; f < 1024; f++) {
+        u8 by = b[8 + f];
+        for (int c = 0; c < 2; c++) {
+            int code = (by >> (c * 4)) & 15, step = stepTab[idx[c]], vp = step >> 3;
+            if (code & 4) vp += step; if (code & 2) vp += step >> 1; if (code & 1) vp += step >> 2;
+            pred[c] += (code & 8) ? -vp : vp; if (pred[c] > 32767) pred[c] = 32767; if (pred[c] < -32768) pred[c] = -32768;
+            idx[c] += idxTab[code]; if (idx[c] < 0) idx[c] = 0; if (idx[c] > 88) idx[c] = 88;
+            mblk[f * 2 + c] = (int16_t)pred[c];
+        }
+    }
+    mpos = 0;
 }
 static void *audioThread(void *) {
     static int16_t buf[256 * 2];
     for (;;) {
         for (int i = 0; i < 256; i++) {
             float l = 0;
-            for (int v = 0; v < 6; v++) {
+            for (int v = 0; v < 8; v++) {
                 const Snd *s = vc[v].s; if (!s) continue;
                 if (vc[v].pos < s->n) { l += s->d[vc[v].pos * 2] * vc[v].vol; vc[v].pos++; }
                 if (vc[v].pos >= s->n) vc[v].s = 0;
             }
-            if (l > 32000) l = 32000; if (l < -32000) l = -32000;
-            buf[i * 2] = buf[i * 2 + 1] = (int16_t)l;
+            float r = l;
+            if (mf && (mtarget > 0 || mvol > 0.0005f)) {
+                if (mpos >= 1024) musicNext();
+                mvol += (mtarget - mvol) * 0.00012f; l += mblk[mpos * 2] * mvol; r += mblk[mpos * 2 + 1] * mvol; mpos++;
+            }
+            if (l > 32000) l = 32000; if (l < -32000) l = -32000; if (r > 32000) r = 32000; if (r < -32000) r = -32000;
+            buf[i * 2] = (int16_t)l; buf[i * 2 + 1] = (int16_t)r;
         }
         sceAudioOutOutput(audH, buf);
     }
@@ -205,7 +238,9 @@ static void *audioThread(void *) {
 }
 static void audioInit(int userId) {
     sClick = mkSnd(120, fClick, 0.7f); sTick = mkSnd(40, fTick, 0.35f); sRefresh = mkSnd(300, fRefresh, 0.5f);
-    sStart = mkSnd(900, fStart, 0.8f); sBlip = mkSnd(110, fBlip, 0.3f);
+    sStart = mkSnd(900, fStart, 0.8f); sBlip = mkSnd(110, fBlip, 0.3f); sLand = mkSnd(450, fLand, 0.9f); sWhoosh = mkSnd(550, fWhoosh, 0.6f);
+    sOk = mkSnd(330, fOk, 0.6f); sDel = mkSnd(300, fDel, 0.6f); sErr = mkSnd(200, fErr, 0.5f); sType = mkSnd(40, fType, 0.4f);
+    mf = fopen("/app0/assets/audio/music.adpcm", "rb"); if (mf) setvbuf(mf, NULL, _IOFBF, 131072);
     if (sceAudioOutInit() != 0) return;
     audH = sceAudioOutOpen(userId, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0, 256, 48000, ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
     if (audH < 0) return;
@@ -553,25 +588,61 @@ static void drawBtnLabel(int style, const char *label, const char *hint, int bx,
     (void)style;
 }
 
+static float bounce(float t) {
+    t = clamp01(t);
+    if (t < 1 / 2.75f) return 7.5625f * t * t;
+    if (t < 2 / 2.75f) { t -= 1.5f / 2.75f; return 7.5625f * t * t + 0.75f; }
+    if (t < 2.5f / 2.75f) { t -= 2.25f / 2.75f; return 7.5625f * t * t + 0.9375f; }
+    t -= 2.625f / 2.75f; return 7.5625f * t * t + 0.984375f;
+}
 static void drawSplash(double t) {
     memcpy(bb, bgSplash, (size_t)W * H * 4);
-    float lp = easeBack((float)((t - 0.25) / 0.8)); int la = (int)(clamp01((float)((t - 0.25) / 0.3)) * 255);
-    int size = 512, lx = (W - size) / 2, ly = 130 - (int)(520 * (1 - lp));
-    fillRect(lx + 60, 130 + size - 40, size - 120, 24, 0x000000, (int)(la * 0.45f));
-    blitRegion(imLogo, 0, 0, imLogo.w, imLogo.h, lx, ly, size, size, la);
-    int ta = (int)(clamp01((float)((t - 0.9) / 0.5)) * 255);
-    drawCentered("MC Server Status", W / 2, 700, 5, 0xFFFFFF, ta);
-    drawCentered("Live Minecraft server browser", W / 2, 765, 3, 0xAAAAAA, ta);
+    for (int k = 0; k < 28; k++) {  // drifting pixels
+        int x = (k * 173 + 40) % W; float yy = H - fmodf((float)t * 45 + k * 71, H + 40); int sz = 6 + (k % 3) * 4;
+        fillRect(x, (int)yy, sz, sz, (k & 1) ? 0x55FF55 : 0x8B5A2B, 55);
+    }
+    const double T0 = 0.9, FALL = 1.1; const int size = 480, groundY = 150;
+    float fp = (float)((t - T0) / FALL), bp = bounce(fp);
+    int ly = -size - 40 + (int)((groundY + size + 40) * bp);
+    if (fp >= 1) ly = groundY + (int)(sinf((float)(t - T0 - FALL) * 2.2f) * 10);
+    static int landStage = 0; double ti = T0 + 0.364 * FALL;
+    if (landStage == 0 && t > ti) { play(sLand); landStage = 1; }
+    if (landStage == 1 && t > T0 + 0.727 * FALL) { play(sLand, 0.4f); landStage = 2; }
+    int shx = 0, shy = 0; double sa = t - ti; if (sa > 0 && sa < 0.35) { float m = (float)(1 - sa / 0.35) * 10; shx = (int)(sinf((float)sa * 90) * m); shy = (int)(cosf((float)sa * 70) * m); }
+    int cx = W / 2 + shx, lx = cx - size / 2;
+    int sw = 200 + (int)(220 * (fp > 1 ? 1 : fp < 0 ? 0 : fp)); int sy = groundY + size - 20 + shy;
+    fillRect(cx - sw / 2, sy, sw, 20, 0x000000, 70); fillRect(cx - sw / 2 + 24, sy - 8, sw - 48, 36, 0x000000, 40);
+    blitRegion(imLogo, 0, 0, imLogo.w, imLogo.h, lx, ly + shy, size, size, 255);
+    if (sa > 0 && sa < 0.9) {  // dust burst at impact
+        for (int k = 0; k < 24; k++) {
+            float vx = (k - 11.5f) * 42, vy = -(160 + (k * 53) % 220), age = (float)sa;
+            int x = W / 2 + (int)(vx * age), y = groundY + size - 30 + (int)(vy * age + 450 * age * age);
+            fillRect(x, y, 14, 14, (k & 1) ? 0x6FCB4A : 0x7A5236, (int)((1 - age / 0.9f) * 230));
+        }
+    }
+    const char *title = "MC Server Status"; int full = strlen(title), nch = 0;
+    if (t >= 2.5) { nch = (int)((t - 2.5) / 0.085) + 1; if (nch > full) nch = full; }
+    static int typed = 0; while (typed < nch) { play(sType, 0.7f); typed++; }
+    char tb[32]; memcpy(tb, title, nch); tb[nch] = 0; int tx = (W - textWidth(title, 5)) / 2;
+    if (nch) drawStr(tb, tx, 700, 5, 0xFFFFFF);
+    if (nch < full && ((int)(t * 4) & 1) && t >= 2.4) drawStr("_", tx + nch * fnt.cw * 5, 700, 5, 0xFFFFFF);
+    int sa2 = (int)(clamp01((float)((t - 4.0) / 0.6)) * 255); drawCentered("Live Minecraft server browser", W / 2, 765, 3, 0xAAAAAA, sa2);
+    int ta = (int)(clamp01((float)((t - 2.0) / 0.6)) * 255);
     bool ready = true; for (int i = 0; i < nsv; i++) if (sv[i]->state == 0) ready = false;
-    float target = clamp01((float)((t - 0.6) / 1.8)); if (!ready && target > 0.92f) target = 0.92f; if (ready && t > 2.3) target = 1;
-    static float prog = 0; prog += (target - prog) * 0.12f;
+    float target = clamp01((float)((t - 2.2) / 4.4)); if (!ready && target > 0.92f) target = 0.92f;
+    static float prog = 0; prog += (target - prog) * 0.1f;
     int bx = (W - 800) / 2, by = 880;
     fillRect(bx - 6, by - 6, 812, 36, 0x808080, ta); fillRect(bx - 2, by - 2, 804, 28, 0x000000, ta);
     fillRect(bx, by, (int)(800 * prog), 24, 0x55FF55, ta); fillRect(bx, by, (int)(800 * prog), 8, 0xAAFFAA, ta);
-    drawCentered(ready ? "Ready" : (nsv ? "Pinging servers..." : "Loading..."), W / 2, 925, 3, 0x888888, ta);
-    if (splashEnd < 0 && t > 2.4 && ready && prog > 0.97f) splashEnd = t; if (splashEnd < 0 && t > 5.0) splashEnd = t;
-    if (splashEnd >= 0) { float f = clamp01((float)((t - splashEnd) / 0.3)); fillRect(0, 0, W, H, 0x000000, (int)(f * 255)); if (f >= 1) { splashDone = true; tMenu = t; } }
-    float f0 = 1 - clamp01((float)(t / 0.4)); if (f0 > 0) fillRect(0, 0, W, H, 0x000000, (int)(f0 * 255));
+    const char *st = t < 3.3 ? "Loading textures..." : t < 4.6 ? "Tuning the sound..." : t < 5.8 ? "Connecting to the network..." : ready ? "Almost there..." : "Pinging servers...";
+    drawCentered(st, W / 2, 925, 3, 0x888888, ta);
+    if (t > 2.5) drawCentered("Press X to skip", W / 2, 1030, 2, 0x555555, (int)(60 + 40 * sinf((float)t * 3)));
+    if (splashEnd < 0 && t > 6.9 && ready && prog > 0.98f) splashEnd = t; if (splashEnd < 0 && t > 10.0) splashEnd = t;
+    if (splashEnd >= 0) {
+        float f = clamp01((float)((t - splashEnd) / 0.5)); fillRect(0, 0, W, H, 0x000000, (int)(f * 255));
+        if (f >= 1) { splashDone = true; tMenu = t; play(sWhoosh); mtarget = musicOn ? 0.32f : 0.f; }
+    }
+    float f0 = 1 - clamp01((float)(t / 0.6)); if (f0 > 0) fillRect(0, 0, W, H, 0x000000, (int)(f0 * 255));
 }
 
 static void drawList(double tm, double t) {
@@ -612,7 +683,7 @@ static void drawList(double tm, double t) {
         drawBtnLabel(0, BL[b], BH[b], BX[b], BY[b] + (int)((1 - pb) * 220), 400, en, (t - btnT[b]) < 0.15, false);
     }
     float hp = clamp01((float)((tm - 1.3) / 0.4));
-    if (hp > 0 && (t - toastT) > 2.6) drawCentered("Options  Details      Up/Down  Select", W / 2, 1040, 3, 0x888888, (int)(hp * 255));
+    if (hp > 0 && (t - toastT) > 2.6) drawCentered("Options  Details     L1  Music     Up/Down  Select", W / 2, 1040, 3, 0x888888, (int)(hp * 255));
     drawToast(t);
     float f = 1 - clamp01((float)(tm / 0.7)); if (f > 0) fillRect(0, 0, W, H, 0x000000, (int)(f * 255));
     if (showDetails && nsv) {
@@ -681,7 +752,7 @@ static bool imeText(const char *title, char *buf, int maxLen) {
     buf[n] = 0; return true;
 }
 static void openEdit(int idx) {
-    edIdx = idx; edFocus = 0; mode = M_EDIT;
+    edIdx = idx; edFocus = 0; mode = M_EDIT; play(sWhoosh, 0.5f);
     if (idx >= 0) {
         strncpy(edName, sv[idx]->name, 63); edName[63] = 0;
         if (sv[idx]->port) snprintf(edHost, sizeof edHost, "%s:%d", sv[idx]->host, sv[idx]->port); else strncpy(edHost, sv[idx]->host, 127);
@@ -689,14 +760,14 @@ static void openEdit(int idx) {
 }
 static void finishEdit() {
     trim(edHost); trim(edName);
-    if (!edHost[0]) { toast("Enter a server address"); edFocus = 1; return; }
+    if (!edHost[0]) { toast("Enter a server address"); play(sErr); edFocus = 1; return; }
     if (edIdx < 0) {
         Srv *s = newServer(edName, edHost); if (!s) { toast("Server list is full (16)"); return; }
-        sel = nsv - 1; refreshOne(s, false); toast(saveServers() ? "Server added" : "Added (could not save to /data)");
+        sel = nsv - 1; refreshOne(s, false); play(sOk); toast(saveServers() ? "Server added" : "Added (could not save to /data)");
     } else {
         Srv *s = sv[edIdx]; parseHostPort(edHost, s->host, sizeof s->host, &s->port);
         strncpy(s->name, edName[0] ? edName : s->host, 63); s->name[63] = 0; for (char *c = s->name; *c; c++) if (*c == '|') *c = '-';
-        refreshOne(s, false); toast(saveServers() ? "Server updated" : "Updated (could not save to /data)");
+        refreshOne(s, false); play(sOk); toast(saveServers() ? "Server updated" : "Updated (could not save to /data)");
     }
     mode = M_LIST;
 }
@@ -705,7 +776,7 @@ static void deleteSelected() {
     for (int i = sel; i < nsv - 1; i++) sv[i] = sv[i + 1];
     nsv--; if (sel >= nsv) sel = nsv > 0 ? nsv - 1 : 0;
     if (d->busy) d->dead = 1; else free(d);
-    toast(saveServers() ? "Server removed" : "Removed (could not save to /data)");
+    play(sDel); toast(saveServers() ? "Server removed" : "Removed (could not save to /data)");
 }
 
 int main() {
@@ -715,16 +786,19 @@ int main() {
     loadImg("dirt", imDirt); loadImg("btn_normal", imBtn[0]); loadImg("btn_hover", imBtn[1]); loadImg("btn_disabled", imBtn[2]); loadImg("ping", imPing); loadImg("logo", imLogo); loadFont();
     ((fnModLoad)sceSysmoduleLoadModuleInternal)(MC_SYSMODULE_NET); sceNetInit(); netPool = ((fnPoolCreate)sceNetPoolCreate)("mcpool", 1024 * 1024, 0);
     sceSysmoduleLoadModule(ORBIS_SYSMODULE_IME_DIALOG); sceCommonDialogInitialize();
-    scePadInit(); OrbisUserServiceInitializeParams up; memset(&up, 0, sizeof up); sceUserServiceInitialize(&up);
-    int uid = 0; sceUserServiceGetInitialUser(&uid); g_uid = uid; int pad = scePadOpen(uid, 0, 0, NULL);
+    scePadInit(); OrbisUserServiceInitializeParams up; memset(&up, 0, sizeof up); up.priority = ORBIS_KERNEL_PRIO_FIFO_LOWEST; sceUserServiceInitialize(&up);
+    int uid = 0; sceUserServiceGetInitialUser(&uid); g_uid = uid; int pad = scePadOpen(uid, 0, 0, NULL); double padTry = 0;
     audioInit(uid); loadServers(); bakeBg();
     g_t0 = nowS(); double last = 0, exitAt = -1, lastAuto = 0; uint32_t prev = 0; bool startPlayed = false;
     refreshAll(false);
     for (;;) {
         double t = nowS() - g_t0, dt = t - last; last = t; if (dt > 0.1) dt = 0.1;
         if (!startPlayed && t > 0.2) { play(sStart); startPlayed = true; }
-        uint32_t btn = 0; OrbisPadData pd; if (pad >= 0 && scePadReadState(pad, &pd) == 0) btn = pd.buttons;
+        if (pad < 0 && t - padTry > 1.0) { padTry = t; pad = scePadOpen(uid, 0, 0, NULL); }
+        uint32_t btn = 0; OrbisPadData pd; memset(&pd, 0, sizeof pd); if (pad >= 0) { scePadReadState(pad, &pd); btn = pd.buttons; }
         uint32_t pr = btn & ~prev; prev = btn;
+        if (!splashDone && splashEnd < 0 && t > 1.5 && (pr & (ORBIS_PAD_BUTTON_CROSS | ORBIS_PAD_BUTTON_CIRCLE))) splashEnd = t;
+        if (splashDone && (pr & ORBIS_PAD_BUTTON_L1)) { musicOn = !musicOn; mtarget = musicOn ? 0.32f : 0.f; toast(musicOn ? "Music on" : "Music off"); play(sClick); }
         if (splashDone && t - tMenu > 0.9 && exitAt < 0) {
             if (mode == M_LIST && showDetails) {
                 if (pr & (ORBIS_PAD_BUTTON_CIRCLE | ORBIS_PAD_BUTTON_OPTIONS | ORBIS_PAD_BUTTON_CROSS)) { showDetails = false; play(sClick); }
@@ -735,7 +809,7 @@ int main() {
                 if (pr & ORBIS_PAD_BUTTON_CIRCLE) { btnT[4] = t; play(sClick); exitAt = t + 0.25; }
                 if (pr & ORBIS_PAD_BUTTON_TRIANGLE) { btnT[0] = t; play(sClick); openEdit(-1); }
                 if ((pr & ORBIS_PAD_BUTTON_SQUARE) && nsv) { btnT[1] = t; play(sClick); openEdit(sel); }
-                if ((pr & ORBIS_PAD_BUTTON_R1) && nsv) { btnT[2] = t; play(sClick); cfFocus = 1; mode = M_CONFIRM; }
+                if ((pr & ORBIS_PAD_BUTTON_R1) && nsv) { btnT[2] = t; play(sClick); cfFocus = 1; mode = M_CONFIRM; play(sWhoosh, 0.5f); }
                 if ((pr & ORBIS_PAD_BUTTON_OPTIONS) && nsv) { play(sClick); showDetails = true; }
             } else if (mode == M_EDIT) {
                 if ((pr & ORBIS_PAD_BUTTON_DOWN) && edFocus < 3) { edFocus++; play(sTick); }

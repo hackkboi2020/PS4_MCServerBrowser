@@ -161,7 +161,7 @@ static Snd sClick, sTick, sRefresh, sStart, sBlip;
 static Voice vc[6];
 static int audH = -1;
 typedef float (*SynthFn)(float t, float dur);
-static float frand() { return (float)rand() / RAND_MAX * 2.f - 1.f; }
+static float frand() { return (float)rand() / 2147483647.0f * 2.f - 1.f; }
 static Snd mkSnd(int ms, SynthFn fn, float gain) {
     Snd s; s.n = 48000 * ms / 1000; s.d = (int16_t *)malloc(s.n * 4); float dur = ms / 1000.f;
     for (int i = 0; i < s.n; i++) {
@@ -218,6 +218,13 @@ struct Srv {
 };
 static Srv sv[16]; static int nsv = 0;
 static int netPool = -1;
+#define MC_SYSMODULE_NET 0x8000001C  // libSceNet (same value as ORBIS_SYSMODULE_INTERNAL_NET)
+// Older SDK headers declare these without prototypes, so call them through explicit function pointer types.
+typedef int (*fnResCreate)(const char *, int, int);
+typedef int (*fnResNtoa)(int, const char *, void *, int, int, int);
+typedef int (*fnResDestroy)(int);
+typedef int (*fnPoolCreate)(const char *, int, int);
+typedef int (*fnModLoad)(uint32_t);
 
 static int putVar(u8 *b, int v) { int n = 0; uint32_t u = (uint32_t)v; do { u8 t = u & 0x7F; u >>= 7; if (u) t |= 0x80; b[n++] = t; } while (u); return n; }
 static const char *jkey(const char *j, const char *key) {
@@ -292,12 +299,12 @@ static int queryServer(const char *host, int port, Srv *o) {
     o->err[0] = 0; uint32_t ip = 0; in_addr_t ia = inet_addr(host);
     if (ia != (in_addr_t)-1) ip = ia;
     else {
-        int rid = sceNetResolverCreate("mcres", netPool, 0);
+        int rid = ((fnResCreate)sceNetResolverCreate)("mcres", netPool, 0);
         if (rid < 0) { strcpy(o->err, "Network error"); return 0; }
-        OrbisNetInAddr a; memset(&a, 0, sizeof a);
-        int rc = sceNetResolverStartNtoa(rid, host, &a, 2000000, 2, 0); sceNetResolverDestroy(rid);
+        uint32_t a = 0;
+        int rc = ((fnResNtoa)sceNetResolverStartNtoa)(rid, host, &a, 2000000, 2, 0); ((fnResDestroy)sceNetResolverDestroy)(rid);
         if (rc < 0) { strcpy(o->err, "Can't resolve hostname"); return 0; }
-        memcpy(&ip, &a, 4);
+        ip = a;
     }
     int s = socket(AF_INET, SOCK_STREAM, 0); if (s < 0) { strcpy(o->err, "Network error"); return 0; }
     struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
@@ -484,7 +491,7 @@ int main() {
     if (!videoInit()) for (;;) sceKernelSleep(1);
     bb = (u32 *)malloc((size_t)W * H * 4); bg = (u32 *)malloc((size_t)W * H * 4);
     loadImg("dirt", imDirt); loadImg("btn_normal", imBtn[0]); loadImg("btn_hover", imBtn[1]); loadImg("btn_disabled", imBtn[2]); loadImg("ping", imPing); loadFont();
-    sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET); sceNetInit(); netPool = sceNetPoolCreate("mcpool", 1024 * 1024, 0);
+    ((fnModLoad)sceSysmoduleLoadModuleInternal)(MC_SYSMODULE_NET); sceNetInit(); netPool = ((fnPoolCreate)sceNetPoolCreate)("mcpool", 1024 * 1024, 0);
     scePadInit(); OrbisUserServiceInitializeParams up; memset(&up, 0, sizeof up); sceUserServiceInitialize(&up);
     int uid = 0; sceUserServiceGetInitialUser(&uid); int pad = scePadOpen(uid, 0, 0, NULL);
     audioInit(uid); loadServers(); bakeBg();
